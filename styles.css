@@ -624,3 +624,11 @@ body.theme-print .cl-c, body.theme-bw .cl-c { color: var(--text); font-weight: 8
 .transpose-val .deg-one { font-size: .62em; opacity: .7; margin-right: 1px; }
 .key-change { font-size: 11px; font-weight: 700; color: var(--accent, #F5B942); border: 1px solid currentColor; border-radius: 999px; padding: 1px 7px; margin-left: 6px; white-space: nowrap; }
 .cl-c sub, .chord-row .chord-badge sub { font-size: .7em; vertical-align: baseline; position: relative; top: .1em; }
+/* перенос песен между командами */
+.imp-list { max-height: 46vh; overflow-y: auto; border-radius: 12px; background: var(--surface); }
+.imp-row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-bottom: 1px solid var(--border, rgba(255,255,255,.06)); cursor: pointer; }
+.imp-row:last-child { border-bottom: 0; }
+.imp-row input { width: 18px; height: 18px; accent-color: var(--primary); flex: none; }
+.imp-title { flex: 1; font-size: 14px; }
+.imp-row.is-dup .imp-title { color: var(--muted); }
+.imp-dup { font-size: 11px; color: var(--muted); white-space: nowrap; }

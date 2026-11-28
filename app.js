@@ -3606,6 +3606,7 @@ function renderTeamDrawer(d) {
     <div class="section-header">Участники: ${d.members.length}</div>
     ${members}
     <div class="section-header">Ещё</div>
+    ${importSourcesFor(currentTeam).length ? '<button class="ctrl-btn" id="team-import" style="width:100%;justify-content:center;height:44px;margin-bottom:8px">Перенести песни из другой команды</button><div id="team-import-box"></div>' : ''}
     ${isOwner ? '<button class="ctrl-btn" id="team-rename" style="width:100%;justify-content:center;height:44px;margin-bottom:8px">Переименовать команду</button>' : ''}
     <button class="ctrl-btn" id="team-trash" style="width:100%;justify-content:center;height:44px;margin-bottom:8px">Корзина: удалённые песни</button>
     <div id="team-trash-list"></div>
@@ -3623,6 +3624,7 @@ function renderTeamDrawer(d) {
     updateTeamBar(); openTeamDrawer();
   } }));
   onIf('team-trash', () => loadTrash($('team-trash-list')));
+  onIf('team-import', () => openTeamImport($('team-import-box')));
   onIf('team-leave', () => showConfirm({ title: 'Выйти из команды?', msg: 'Песни команды пропадут с этого устройства. Вернуться можно по ссылке-приглашению.', okLabel: 'Выйти', onOk: async () => {
     const r = await api('DELETE', teamBase() + '/members/' + myId);
     if (!r.ok) { showToast('Не удалось: ' + r.error); return; }
@@ -3637,6 +3639,84 @@ function renderTeamDrawer(d) {
       if (!r.ok) { showToast('Не удалось: ' + r.error); return; }
       openTeamDrawer();
     } })));
+}
+// ── Перенос песен из другой своей команды в текущую (копии; в исходной команде песни остаются)
+function importSourcesFor(teamId) {
+  const list = _teams.filter(t => t.id !== teamId).map(t => ({ id: t.id, name: t.name }));
+  if (_legacyOpen) list.unshift({ id: null, name: LEGACY_NAME });
+  return list;
+}
+const _titleKey = t => String(t || '').toLowerCase().replace(/ё/g, 'е').replace(/[^a-zа-я0-9]+/g, ' ').trim();
+let _imp = null; // { songs, picked:Set, q, srcName, target }
+function openTeamImport(box) {
+  const src = importSourcesFor(currentTeam);
+  const pick = async t => {
+    box.innerHTML = '<div class="format-hint" style="margin:6px 0 10px">Загружаем песни «' + escapeHtml(t.name) + '»…</div>';
+    const base = t.id ? '/api/t/' + encodeURIComponent(t.id) : '/api';
+    const r = await api('GET', base + '/sync?since=0');
+    if (!r.ok) { box.innerHTML = '<div class="format-hint">Не удалось: ' + escapeHtml(r.error) + '</div>'; return; }
+    const have = new Set(songsCache.map(x => _titleKey(x.title)));
+    const songs = (r.data.songs || []).filter(x => !x.deleted)
+      .map(x => ({ ...x, _dup: have.has(_titleKey(x.title)) }))
+      .sort((a, b) => a._dup - b._dup || String(a.title).localeCompare(String(b.title), 'ru'));
+    _imp = { songs, picked: new Set(songs.filter(x => !x._dup).map(x => x.id)), q: '', srcName: t.name, target: currentTeam, box };
+    renderTeamImport();
+  };
+  if (src.length === 1) { pick(src[0]); return; }
+  box.innerHTML = '<div class="format-hint" style="margin:6px 0 8px">Откуда перенести?</div>' +
+    src.map((t, i) => `<button class="ctrl-btn" data-imp-src="${i}" style="width:100%;justify-content:center;height:42px;margin-bottom:6px">${escapeHtml(t.name)}</button>`).join('');
+  box.querySelectorAll('[data-imp-src]').forEach(b => b.addEventListener('click', () => pick(src[+b.dataset.impSrc])));
+}
+function renderTeamImport() {
+  const m = _imp; if (!m) return;
+  const q = _titleKey(m.q);
+  const shown = m.songs.filter(x => !q || _titleKey(x.title).includes(q));
+  const dups = m.songs.filter(x => x._dup).length;
+  m.box.innerHTML = `
+    <div class="format-hint" style="margin:6px 0 8px">Из «${escapeHtml(m.srcName)}»: ${m.songs.length} песен${dups ? `, ${dups} уже есть здесь (не отмечены)` : ''}. В исходной команде песни останутся.</div>
+    <input class="search-input" id="imp-q" placeholder="Поиск по названию" value="${escapeHtml(m.q)}" style="width:100%;margin-bottom:8px;padding-left:14px;background:rgba(127,127,127,.12)">
+    <div style="display:flex;gap:8px;margin-bottom:8px">
+      <button class="ctrl-btn" id="imp-all" style="flex:1;justify-content:center;height:36px">Отметить все${q ? ' найденные' : ''}</button>
+      <button class="ctrl-btn" id="imp-none" style="flex:1;justify-content:center;height:36px">Снять все</button>
+    </div>
+    <div class="imp-list">${shown.map(x => `<label class="imp-row${x._dup ? ' is-dup' : ''}"><input type="checkbox" data-imp="${escapeHtml(x.id)}"${m.picked.has(x.id) ? ' checked' : ''}>
+      <span class="imp-title">${escapeHtml(x.title || 'Без названия')}</span>${x._dup ? '<span class="imp-dup">уже есть</span>' : ''}</label>`).join('') || '<div class="format-hint">Ничего не найдено</div>'}</div>
+    <button class="btn-primary" id="imp-go" style="width:100%;margin-top:10px"${m.picked.size ? '' : ' disabled'}>Перенести: ${m.picked.size}</button>`;
+  const qi = $('imp-q');
+  qi.addEventListener('input', () => { m.q = qi.value; const pos = qi.selectionStart; renderTeamImport(); const n = $('imp-q'); n.focus(); n.setSelectionRange(pos, pos); });
+  $('imp-all').addEventListener('click', () => { shown.forEach(x => m.picked.add(x.id)); renderTeamImport(); });
+  $('imp-none').addEventListener('click', () => { shown.forEach(x => m.picked.delete(x.id)); renderTeamImport(); });
+  m.box.querySelectorAll('[data-imp]').forEach(c => c.addEventListener('change', () => {
+    if (c.checked) m.picked.add(c.dataset.imp); else m.picked.delete(c.dataset.imp);
+    const go = $('imp-go'); go.textContent = 'Перенести: ' + m.picked.size; go.disabled = !m.picked.size;
+  }));
+  $('imp-go').addEventListener('click', runTeamImport);
+}
+async function runTeamImport() {
+  const m = _imp; if (!m || m.target !== currentTeam) return;
+  const go = $('imp-go'); go.disabled = true;
+  const src = m.songs.filter(x => m.picked.has(x.id));
+  const list = src.map(x => {
+    const c = { ...stripLocal(x), id: uid(), updatedAt: Date.now() };
+    delete c._dup; delete c._aiChordsBackup; delete c.deleted; delete c.deletedAt; delete c.deletedBy;
+    return c;
+  });
+  let done = 0;
+  for (let i = 0; i < list.length; i += 50) {
+    go.textContent = `Переносим… ${done} из ${list.length}`;
+    const r = await api('POST', teamBase() + '/batch', { songs: list.slice(i, i + 50) });
+    if (!r.ok) {
+      showToast('Перенесено ' + done + ' из ' + list.length + '. Ошибка: ' + r.error, 5000);
+      src.slice(0, i).forEach(x => { m.picked.delete(x.id); x._dup = true; }); // уже перенесённые не отправляем повторно
+      await pull(); renderTeamImport(); return;
+    }
+    done += ((r.data && r.data.created) || []).length;
+  }
+  await pull();
+  refreshVisible();
+  _imp = null;
+  m.box.innerHTML = `<div class="format-hint" style="margin:6px 0 10px">Готово: перенесено ${done} ${plural(done, 'песня', 'песни', 'песен')} из «${escapeHtml(m.srcName)}».</div>`;
+  showToast('Перенесено песен: ' + done, 4000);
 }
 async function loadTrash(box) {
   box.textContent = 'Загружаем…';
