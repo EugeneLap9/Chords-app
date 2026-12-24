@@ -6,6 +6,13 @@
 
 const CE = window.ChordsEngine;
 
+// Старые версии ставили service worker, который отдавал устаревшие файлы, — убираем его и его кэш.
+// (Встроенных скриптов в index.html нет намеренно: их запрещает Content-Security-Policy.)
+if ('serviceWorker' in navigator) navigator.serviceWorker.getRegistrations().then(r => r.forEach(x => x.unregister())).catch(() => {});
+if ('caches' in window) caches.keys().then(keys => keys.forEach(k => caches.delete(k))).catch(() => {});
+// Шрифты подключаются после первой отрисовки, чтобы не задерживать её
+{ const f = document.getElementById('fonts-css'); if (f) f.media = 'all'; }
+
 // ═══════════════════════════════════════════
 //  UTILS
 // ═══════════════════════════════════════════
@@ -19,9 +26,12 @@ const LS = {
   get(key, fallback = null) { try { const v = localStorage.getItem(key); return v != null ? JSON.parse(v) : fallback; } catch { return fallback; } },
   set(key, val) { try { localStorage.setItem(key, JSON.stringify(val)); return true; } catch { return false; } }
 };
+// Сегодня по местному времени: toISOString() даёт UTC, и после полуночи в Ташкенте это ещё вчера
+function localDate() { const d = new Date(), p = n => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; }
 function debounce(fn, ms) { let t; return function (...a) { clearTimeout(t); t = setTimeout(() => fn.apply(this, a), ms); }; }
 
-function showConfirm({ title, msg, okLabel = 'Удалить', cancelLabel = 'Отмена', onOk, onCancel }) {
+// mustChoose — окно закрывается только кнопками (не тапом мимо и не Escape)
+function showConfirm({ title, msg, okLabel = 'Удалить', cancelLabel = 'Отмена', onOk, onCancel, mustChoose }) {
   const el = document.createElement('div');
   el.className = 'confirm-dialog-overlay';
   el.innerHTML = `<div class="confirm-dialog">
@@ -32,13 +42,14 @@ function showConfirm({ title, msg, okLabel = 'Удалить', cancelLabel = 'О
       <button class="confirm-dialog-ok">${escapeHtml(okLabel)}</button>
     </div></div>`;
   document.body.appendChild(el);
-  const esc = e => { if (e.key === 'Escape') cancel(); };
+  const esc = e => { if (e.key === 'Escape' && !mustChoose) cancel(); };
   const close = () => { el.remove(); document.removeEventListener('keydown', esc); };
   const cancel = () => { close(); if (onCancel) onCancel(); };
   el.querySelector('.confirm-dialog-cancel').onclick = cancel;
   el.querySelector('.confirm-dialog-ok').onclick = () => { close(); onOk(); };
-  el.addEventListener('click', e => { if (e.target === el) cancel(); });
+  el.addEventListener('click', e => { if (e.target === el && !mustChoose) cancel(); });
   document.addEventListener('keydown', esc);
+  if (mustChoose) el.dataset.mustChoose = '1';
   return el;
 }
 
@@ -59,6 +70,16 @@ function openMenu(anchor, items) {
   m.className = 'overflow-menu';
   items.filter(Boolean).forEach(it => {
     const d = document.createElement('div');
+    if (it.sep) { d.className = 'overflow-menu-sep'; m.appendChild(d); return; }
+    if (it.stepper) { // «Размер текста  −  120%  +»: меняется на месте, меню не закрывается
+      d.className = 'overflow-menu-stepper';
+      d.innerHTML = `<span>${escapeHtml(it.stepper)}</span><button aria-label="Меньше">−</button><b></b><button aria-label="Больше">+</button>`;
+      const [dec, inc] = d.querySelectorAll('button'), val = d.querySelector('b');
+      const show = () => { val.textContent = it.value(); };
+      const step = n => e => { e.stopPropagation(); it.onStep(n); show(); };
+      dec.addEventListener('click', step(-1)); inc.addEventListener('click', step(1)); show();
+      m.appendChild(d); return;
+    }
     d.className = 'overflow-menu-item' + (it.danger ? ' danger' : '') + (it.disabled ? ' menu-info' : '');
     d.textContent = it.label;
     if (it.id) d.id = it.id;
@@ -91,18 +112,16 @@ function openMenu(anchor, items) {
 const IDB = (() => {
   const DB_VER = 1;
   let DB_NAME = 'chordbook_v1';
-  let _db = null;
+  const conns = new Map(); // имя базы → Promise<IDBDatabase>
   // У каждой команды своя локальная база на устройстве (основная — прежняя chordbook_v1)
-  function useNamespace(teamId) {
-    const name = !teamId || teamId === 'main' ? 'chordbook_v1' : 'chordbook_t_' + teamId;
-    if (name === DB_NAME) return;
-    if (_db) { try { _db.close(); } catch {} _db = null; }
-    DB_NAME = name;
-  }
-  function open() {
-    if (_db) return Promise.resolve(_db);
-    return new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB_NAME, DB_VER);
+  const dbName = teamId => !teamId || teamId === 'main' ? 'chordbook_v1' : 'chordbook_t_' + teamId;
+  function useNamespace(teamId) { DB_NAME = dbName(teamId); }
+  // Имя базы фиксируется в момент вызова: запись, начатая до переключения команды,
+  // попадёт в базу своей команды, а не той, на которую успели переключиться.
+  function open(name = DB_NAME) {
+    if (conns.has(name)) return conns.get(name);
+    const p = new Promise((resolve, reject) => {
+      const req = indexedDB.open(name, DB_VER);
       req.onupgradeneeded = e => {
         const db = e.target.result;
         if (!db.objectStoreNames.contains('songs')) {
@@ -113,17 +132,31 @@ const IDB = (() => {
         if (!db.objectStoreNames.contains('setlists')) db.createObjectStore('setlists', { keyPath: 'id' });
         if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta', { keyPath: 'key' });
       };
-      req.onsuccess = e => { _db = e.target.result; resolve(_db); };
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => conns.delete(name); // система закрыла соединение — откроем заново
+        db.onversionchange = () => { conns.delete(name); db.close(); };
+        resolve(db);
+      };
       req.onerror = () => reject(req.error);
     });
+    conns.set(name, p);
+    p.catch(() => conns.delete(name));
+    return p;
+  }
+  // Удалить локальную базу команды (после выхода из неё)
+  async function drop(teamId) {
+    const name = dbName(teamId), c = conns.get(name);
+    if (c) { conns.delete(name); try { (await c).close(); } catch {} }
+    await new Promise(res => { const r = indexedDB.deleteDatabase(name); r.onsuccess = r.onerror = r.onblocked = () => res(); });
   }
   const reqP = req => new Promise((res, rej) => { req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error); });
-  const store = (name, mode = 'readonly') => _db.transaction(name, mode).objectStore(name);
+  const getAll = name => open().then(db => reqP(db.transaction(name).objectStore(name).getAll())).then(r => r || []);
   // FIX: replaceAll = clear + put в одной транзакции. Раньше putAll только добавлял —
   // песни, удалённые на другом устройстве, «воскресали» из локальной базы.
   function replaceAll(name, arr, mapFn) {
-    return open().then(() => new Promise((resolve, reject) => {
-      const t = _db.transaction(name, 'readwrite'); const s = t.objectStore(name);
+    return open().then(db => new Promise((resolve, reject) => {
+      const t = db.transaction(name, 'readwrite'); const s = t.objectStore(name);
       t.oncomplete = () => resolve(); t.onerror = () => reject(t.error); t.onabort = () => reject(t.error);
       s.clear();
       for (const x of arr) if (x && x.id) s.put(mapFn ? mapFn(x) : x);
@@ -131,13 +164,11 @@ const IDB = (() => {
   }
   const withLower = s => ({ ...s, title_lower: (s.title || '').toLowerCase() });
   return {
-    open, useNamespace,
-    getAllSongs: () => open().then(() => reqP(store('songs').getAll())).then(r => r || []),
-    putSong: s => open().then(() => reqP(store('songs', 'readwrite').put(withLower(s)))),
-    deleteSong: id => open().then(() => reqP(store('songs', 'readwrite').delete(id))),
+    open, useNamespace, drop,
+    getAllSongs: () => getAll('songs'),
+    putSong: s => open().then(db => reqP(db.transaction('songs', 'readwrite').objectStore('songs').put(withLower(s)))),
     replaceAllSongs: arr => replaceAll('songs', arr, withLower),
-    getAllSetlists: () => open().then(() => reqP(store('setlists').getAll())).then(r => r || []),
-    deleteSetlist: id => open().then(() => reqP(store('setlists', 'readwrite').delete(id))),
+    getAllSetlists: () => getAll('setlists'),
     replaceAllSetlists: arr => replaceAll('setlists', arr),
   };
 })();
@@ -158,18 +189,38 @@ function applyInsets() {
   if (tg) {
     // FIX: в fullscreen-режиме нужен СУММА системного инсета (статус-бар) и
     // инсета контента (кнопки Telegram). Раньше брался только один из них.
-    const sa = (tg.safeAreaInsets && tg.safeAreaInsets.top) || 0;
-    const ca = (tg.contentSafeAreaInsets && tg.contentSafeAreaInsets.top) || 0;
+    // FIX: в Bot API поля называются safeAreaInset / contentSafeAreaInset (ед. число)
+    const insetTop = k => { const v = tg[k] || tg[k + 's']; return (v && v.top) || 0; };
+    const sa = insetTop('safeAreaInset');
+    const ca = insetTop('contentSafeAreaInset');
     top = sa + ca;
     if (!top && tg.isFullscreen && window.innerWidth < 640) top = 80; // старые клиенты не сообщают инсеты
   }
   document.documentElement.style.setProperty('--safe-top', top ? top + 'px' : 'env(safe-area-inset-top, 0px)');
   updateHeaderHeight();
 }
+// Кнопка «Назад» Telegram (и системный жест Android): закрывает окно, выходит из режима или
+// песни — раньше она закрывала всё приложение. Своя кнопка в шапке тогда не дублируется.
+const tgBack = tg && tg.BackButton && typeof tg.BackButton.show === 'function' && (typeof tg.isVersionAtLeast !== 'function' || tg.isVersionAtLeast('6.1')) ? tg.BackButton : null;
+function onSystemBack() {
+  const dlg = document.querySelector('.confirm-dialog-overlay');
+  if (dlg) { if (!dlg.dataset.mustChoose) dlg.querySelector('.confirm-dialog-cancel').click(); return; }
+  if (document.querySelector('.chord-edit-popup.visible')) { _ieHidePopups(); return; }
+  if (_activeMenu) { closeMenu(); return; }
+  const open = [...document.querySelectorAll('.overlay.open')].pop();
+  if (open) { dismissOverlay(open.id); return; }
+  goBack();
+}
+function updateBackButton() {
+  if (!tgBack) return;
+  const need = !!document.querySelector('.overlay.open') || (currentPage !== 'songs' && currentPage !== 'setlists');
+  try { if (need) tgBack.show(); else tgBack.hide(); } catch {}
+}
 function initTelegram() {
   if (!tg) { applyInsets(); return; }
   try {
     tg.ready(); tg.expand();
+    if (tgBack) { tgBack.onClick(onSystemBack); document.body.classList.add('tg-back'); }
     if (typeof tg.requestFullscreen === 'function' && /android|iphone|ipad/i.test(navigator.userAgent)) { try { tg.requestFullscreen(); } catch {} }
     if (typeof tg.disableVerticalSwipes === 'function') tg.disableVerticalSwipes();
     applyInsets();
@@ -233,6 +284,15 @@ function getSongNotation(songId) {
   return appSettings.notation === 'flat' || appSettings.notation === 'sharp' ? appSettings.notation : null;
 }
 
+// Знаки в новой тональности: если человек не выбрал ♯ или ♭ сам, пишем как принято
+// у музыкантов (в F — Bb, а не A#; в E — G#, а не Ab). Без сдвига песня показывается как введена.
+const FLAT_TARGETS = new Set(['F', 'A#', 'D#', 'G#', 'C#', 'Dm', 'Gm', 'Cm', 'Fm', 'A#m', 'D#m']);
+const autoNotation = key => FLAT_TARGETS.has(transposeChord(key, 0, 'sharp')) ? 'flat' : 'sharp';
+function notationAt(song, t) {
+  return getSongNotation(song.id) || (t ? autoNotation(transposeChord(getSongKey(song), t, 'sharp')) : null);
+}
+const keyAt = (song, t) => transposeKey(getSongKey(song), t, notationAt(song, t));
+
 // ═══════════════════════════════════════════
 //  SYNC — каждая песня и сет-лист сохраняются ОТДЕЛЬНО, с ревизией.
 //  • очередь неотправленных изменений (_outbox) хранится в localStorage
@@ -266,7 +326,7 @@ function setCache(kind, arr) { if (kind === 'song') songsCache = arr; else setli
 function stripLocal(o) { const { _rev, _serverTs, _by, title_lower, ...rest } = o; return rest; }
 function itemJson(o) { return JSON.stringify(stripLocal(o)); }
 function fromServer(srv) {
-  const { rev, serverTs, updatedBy, updatedByName, deleted, deletedAt, deletedBy, ...rest } = srv;
+  const { rev, serverTs, updatedBy, updatedByName, deleted, deletedAt, deletedBy, deletedByName, ...rest } = srv;
   return { ...rest, _rev: rev || 0, _serverTs: serverTs || 0, _by: updatedByName || '' };
 }
 function saveOutbox() { LS.set(teamKey('cb_outbox'), _outbox); }
@@ -288,80 +348,143 @@ function showSyncState(state, msg) {
   if (msg) { showSyncStatus(msg); setTimeout(hideSyncStatus, 2500); }
 }
 
+let _flushAgain = false;
+// Отправка очереди. Правка, сделанная во время отправки, уходит следом сразу же,
+// а не ждёт следующего опроса сервера.
 async function flush() {
-  if (_flushing) return _flushing;
+  if (_flushing) { _flushAgain = true; return _flushing; }
   _flushing = (async () => {
-    if (!_outbox.length) return true;
-    if (!navigator.onLine) { _syncState = 'offline'; return false; }
-    const conflicts = [];
-    // много новых песен (импорт) — одной пачкой
-    const newSongs = _outbox.filter(o => o.kind === 'song' && o.op === 'put').map(o => songsCache.find(s => s.id === o.id)).filter(s => s && !s._rev);
-    if (newSongs.length > 3) {
-      for (let i = 0; i < newSongs.length; i += 50) {
-        const chunk = newSongs.slice(i, i + 50);
-        const sent = new Map(chunk.map(s => [s.id, itemJson(s)]));
-        const r = await api('POST', teamBase() + '/batch', { songs: chunk.map(stripLocal) });
-        if (!r.ok) { _syncState = r.status === 401 ? 'noauth' : 'error'; return false; }
-        ((r.data && r.data.created) || []).forEach(c => { if (c && c.kind === 'song' && c.item && sent.has(c.item.id)) applyPushed('song', c.item, sent.get(c.item.id)); });
-      }
-    }
-    for (const op of [..._outbox]) {
-      if (!hasPending(op.kind, op.id)) continue;
-      const path = `${teamBase()}/${KIND_PATH[op.kind]}/${encodeURIComponent(op.id)}`;
-      if (op.op === 'del') {
-        const r = await api('DELETE', path);
-        if (!r.ok) { _syncState = r.status === 401 ? 'noauth' : 'error'; return false; }
-        _outbox = _outbox.filter(x => x !== op); saveOutbox();
-        delete _snap[op.kind][op.id];
-        continue;
-      }
-      const item = cacheOf(op.kind).find(x => x.id === op.id);
-      if (!item) { _outbox = _outbox.filter(x => x !== op); saveOutbox(); continue; }
-      const sentJson = itemJson(item);
-      const r = await api('PUT', path, { item: stripLocal(item), baseRev: item._rev || 0 });
-      if (r.status === 409 && r.data && r.data.current) {
-        _outbox = _outbox.filter(x => x !== op); saveOutbox();
-        conflicts.push({ kind: op.kind, local: item, remote: r.data.current });
-        continue;
-      }
-      if (!r.ok) { _syncState = r.status === 401 ? 'noauth' : r.status === 0 ? 'offline' : 'error'; if (r.status === 413 || r.status === 400) { _outbox = _outbox.filter(x => x !== op); saveOutbox(); showToast('Не сохранено на сервере: ' + r.error); continue; } return false; }
-      if (!r.data || !r.data.item || r.data.item.id !== op.id) { _syncState = 'error'; return false; } // неожиданный ответ — повторим позже
-      applyPushed(op.kind, r.data.item, sentJson);
-    }
-    _syncState = 'ok';
-    for (const c of conflicts) await resolveConflict(c);
-    return true;
+    let ok;
+    do { _flushAgain = false; ok = await flushOnce(); } while (ok && _flushAgain && _outbox.length);
+    return ok;
   })();
   try { return await _flushing; } finally { _flushing = null; }
 }
+const stateOf = r => r.status === 401 ? 'noauth' : r.status === 403 ? 'noteam' : r.status === 0 ? 'offline' : 'error';
+function dequeue(kind, id) { _outbox = _outbox.filter(x => !(x.kind === kind && x.id === id)); saveOutbox(); }
+
+// Содержимое записи без служебных полей и порядка ключей — чтобы узнать свою же версию на сервере
+function canonItem(kind, o) {
+  const t = v => String(v == null ? '' : v).trim();
+  const pick = kind === 'song'
+    ? { title: t(o.title), artist: o.artist || '', key: o.key || '', lyrics: o.lyrics || '', tags: o.tags || [], bpm: Number(o.bpm) || 0, layout: o.chordsOnlyLayout || null, arr: o.arrangement || null }
+    : { name: t(o.name), date: o.date || '', songs: o.songs || [] };
+  return JSON.stringify(pick, (k, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(x => [x, v[x]])) : v);
+}
+const myUserId = () => (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && Number(tg.initDataUnsafe.user.id)) || -1;
+// Отправленное, на что не пришёл ответ: сервер мог успеть это записать
+const _unconfirmed = new Map();
+
+async function flushOnce() {
+  if (!_outbox.length) return true;
+  if (!navigator.onLine) { _syncState = 'offline'; return false; }
+  const team = currentTeam, base = teamBase();
+  const switched = () => currentTeam !== team; // пока шёл запрос, открыли другую команду — ответ уже не наш
+  const conflicts = [];
+  // много новых песен (импорт) — пачками
+  const newSongs = _outbox.filter(o => o.kind === 'song' && o.op === 'put').map(o => songsCache.find(s => s.id === o.id)).filter(s => s && !s._rev);
+  if (newSongs.length > 3) {
+    for (let i = 0; i < newSongs.length; i += 50) {
+      const chunk = newSongs.slice(i, i + 50);
+      const sent = new Map(chunk.map(s => [s.id, itemJson(s)]));
+      const r = await api('POST', base + '/batch', { songs: chunk.map(stripLocal) });
+      if (switched()) return false;
+      if (r.status === 413 || r.status === 400) continue; // пачка не прошла — ниже эти песни уйдут по одной
+      if (!r.ok) { _syncState = stateOf(r); return false; }
+      ((r.data && r.data.created) || []).forEach(c => { if (c && c.kind === 'song' && c.item && sent.has(c.item.id)) applyPushed('song', c.item, sent.get(c.item.id), false); });
+      persistIdb('song');
+    }
+  }
+  for (const op of [..._outbox]) {
+    if (!_outbox.includes(op)) continue; // уже отправлено пачкой или заменено более новой правкой
+    const path = `${base}/${KIND_PATH[op.kind]}/${encodeURIComponent(op.id)}`;
+    if (op.op === 'del') {
+      const r = await api('DELETE', path);
+      if (switched()) return false;
+      if (!r.ok && r.status !== 404 && r.status !== 400) { _syncState = stateOf(r); return false; }
+      _outbox = _outbox.filter(x => x !== op); saveOutbox();
+      delete _snap[op.kind][op.id];
+      continue;
+    }
+    const item = cacheOf(op.kind).find(x => x.id === op.id);
+    if (!item) { if (!_localLoadFailed) { _outbox = _outbox.filter(x => x !== op); saveOutbox(); } continue; }
+    const res = await pushItem(op, item, path, switched);
+    if (res === 'stop') return false;
+    if (res) conflicts.push(res);
+  }
+  _syncState = 'ok';
+  for (const c of conflicts) await resolveConflict(c);
+  return true;
+}
+// → null (готово) | 'stop' (прекратить отправку) | конфликт
+async function pushItem(op, item, path, switched) {
+  const { kind, id } = op, ukey = kind + ':' + id;
+  let baseRev = item._rev || 0;
+  for (let attempt = 0; ; attempt++) {
+    const sentJson = itemJson(item);
+    const r = await api('PUT', path, { item: stripLocal(item), baseRev });
+    if (switched()) return 'stop';
+    const cur = r.status === 409 && r.data && r.data.current;
+    if (cur) {
+      const theirs = cur.deleted ? null : canonItem(kind, cur);
+      // На сервере уже лежит ровно это содержимое: прошлая отправка дошла, потерялся только ответ
+      if (theirs === canonItem(kind, item)) { _unconfirmed.delete(ukey); applyPushed(kind, cur, sentJson); return null; }
+      // Удалил(а) я сам(а), а теперь песня снова здесь — это «Отменить», спрашивать не о чем
+      if (cur.deleted && attempt === 0 && Number(cur.deletedBy) === myUserId()) { baseRev = cur.rev; continue; }
+      // …или лежит моя предыдущая версия, а я успел поправить ещё раз — это не чужая правка
+      if (theirs && attempt === 0 && _unconfirmed.get(ukey) === theirs) { baseRev = cur.rev; continue; }
+      return { kind, local: item, remote: cur }; // правка остаётся в очереди, пока человек не выберет версию
+    }
+    if (!r.ok) {
+      _syncState = stateOf(r);
+      if (r.status === 0 || r.status >= 500) _unconfirmed.set(ukey, canonItem(kind, item));
+      if (r.status === 413 || r.status === 400) { _outbox = _outbox.filter(x => x !== op); saveOutbox(); showToast('Не сохранено на сервере: ' + r.error); return null; }
+      return 'stop';
+    }
+    if (!r.data || !r.data.item || r.data.item.id !== id) { _syncState = 'error'; return 'stop'; } // неожиданный ответ — повторим позже
+    _unconfirmed.delete(ukey);
+    applyPushed(kind, r.data.item, sentJson);
+    return null;
+  }
+}
 // Сервер принял запись: обновляем ревизию, но содержимое не трогаем (вдруг уже есть новые правки)
-function applyPushed(kind, srv, sentJson) {
+function applyPushed(kind, srv, sentJson, persist = true) {
   const list = cacheOf(kind);
   const i = list.findIndex(x => x.id === srv.id);
   if (i === -1) return;
-  const updated = { ...list[i], _rev: srv.rev, _serverTs: srv.serverTs, _by: srv.updatedByName || '' };
+  const mark = o => ({ ...o, _rev: srv.rev, _serverTs: srv.serverTs, _by: srv.updatedByName || '' });
+  const updated = mark(list[i]);
   setCache(kind, [...list.slice(0, i), updated, ...list.slice(i + 1)]);
   _snap[kind][srv.id] = sentJson;
+  // песню уже снова открыли в редакторе, пока шёл запрос: редактор стартовал с этой же версии
+  if (kind === 'song' && _inlineEditActive && _inlineEditSong && _inlineEditSong.id === srv.id && itemJson(_inlineEditSong) === sentJson) _inlineEditSong = mark(_inlineEditSong);
   // из очереди убираем, только если пока шёл запрос не появилось новых правок
-  if (itemJson(updated) === sentJson) { _outbox = _outbox.filter(x => !(x.kind === kind && x.id === srv.id)); saveOutbox(); }
-  persistIdb(kind);
+  if (itemJson(updated) === sentJson) dequeue(kind, srv.id);
+  if (persist) { if (kind === 'song') IDB.putSong(updated).catch(() => {}); else persistIdb(kind); }
 }
-function persistIdb(kind) { (kind === 'song' ? IDB.replaceAllSongs(songsCache) : IDB.replaceAllSetlists(setlistsCache)).catch(() => {}); }
+let _idbStale = false; // последняя запись на устройство не удалась
+let _localLoadFailed = false;
+function persistIdb(kind) { return (kind === 'song' ? IDB.replaceAllSongs(songsCache) : IDB.replaceAllSetlists(setlistsCache)).catch(() => { _idbStale = true; }); }
 
 function resolveConflict(c) {
   return new Promise(resolve => {
     const what = c.kind === 'song' ? 'Песню' : 'Сет-лист';
     const title = c.local.title || c.local.name || '';
-    const who = c.remote.updatedByName || 'другой участник';
+    const gone = !!c.remote.deleted, who = (gone ? c.remote.deletedByName : c.remote.updatedByName) || 'другой участник';
     const takeTheirs = () => {
       const list = cacheOf(c.kind);
       const fresh = fromServer(c.remote);
       const i = list.findIndex(x => x.id === fresh.id);
       if (c.remote.deleted) setCache(c.kind, list.filter(x => x.id !== fresh.id));
       else setCache(c.kind, i === -1 ? [fresh, ...list] : [...list.slice(0, i), fresh, ...list.slice(i + 1)]);
-      _snap[c.kind][fresh.id] = itemJson(fresh);
+      if (c.remote.deleted) delete _snap[c.kind][fresh.id]; else _snap[c.kind][fresh.id] = itemJson(fresh);
+      dequeue(c.kind, fresh.id);
       if (c.kind === 'song') invalidateSongCache(fresh.id);
-      persistIdb(c.kind); refreshVisible();
+      persistIdb(c.kind);
+      // удалённую песню или сет-лист не держим на экране
+      if (gone && isSongOpen(fresh.id)) { performanceMode = false; goBack(); }
+      else if (gone && currentPage === 'setlist-view' && currentSetlistId === fresh.id) showPage('setlists');
+      else refreshVisible();
       resolve();
     };
     const keepMine = () => {
@@ -369,30 +492,45 @@ function resolveConflict(c) {
       const i = list.findIndex(x => x.id === c.local.id);
       if (i !== -1) setCache(c.kind, [...list.slice(0, i), { ...list[i], _rev: c.remote.rev }, ...list.slice(i + 1)]);
       enqueue(c.kind, c.local.id, 'put');
-      resolve(); setTimeout(() => flush(), 0);
+      _flushAgain = true; // текущая отправка сделает ещё один проход
+      resolve();
     };
-    showConfirm({ title: `${what} изменили одновременно с вами`, msg: `«${title}» только что изменил(а) ${who}. Какую версию оставить?`, okLabel: 'Мою', cancelLabel: 'Их версию', onOk: keepMine, onCancel: takeTheirs });
+    if (gone) {
+      const it = c.kind === 'song' ? 'Песню' : 'Сет-лист';
+      showConfirm({ title: `${it} удалили, пока вы вносили правки`, msg: `«${title}» удалил(а) ${who}. Вернуть в библиотеку с вашими правками?`, okLabel: 'Вернуть', cancelLabel: 'Оставить удалённ' + (c.kind === 'song' ? 'ой' : 'ым'), onOk: keepMine, onCancel: takeTheirs, mustChoose: true });
+      return;
+    }
+    // Тап мимо окна не должен молча выбросить чью-то работу — только явный выбор
+    showConfirm({ title: `${what} изменили одновременно с вами`, msg: `«${title}» только что изменил(а) ${who}. Какую версию оставить?`, okLabel: 'Мою', cancelLabel: 'Их версию', onOk: keepMine, onCancel: takeTheirs, mustChoose: true });
   });
 }
-function refreshVisible() {
+// changed — id изменившихся записей; без него обновляется всё, что на экране
+function refreshVisible(changed) {
   if (currentPage === 'songs') renderSongs($('search-input').value);
   else if (currentPage === 'setlists') renderSetlists();
   else if (currentPage === 'setlist-view' && currentSetlistId) { const f = getSlById(currentSetlistId); if (f) renderSetlistView(f); }
-  else if (currentPage === 'song-view' && currentSongId && !_inlineEditActive) { const s = songsCache.find(x => x.id === currentSongId); if (s) renderSongView(s); }
+  else if (currentPage === 'song-view' && currentSongId && !_inlineEditActive && (!changed || changed.has(currentSongId))) rerenderCurrentSong();
 }
 
 // Подтянуть изменения с сервера
-async function pull() {
+// Запас назад по времени: чужая запись могла получить метку раньше нашего запроса, а в базу лечь позже
+const SYNC_OVERLAP = 15000;
+let _pulls = 0;
+async function pull() { _pulls++; try { return await pullOnce(); } finally { _pulls--; } }
+// Фоновое обновление: не поверх уже идущего и не во время правки
+function autoPull() { if (!_pulls && !isEditingDrawerOpen && !_inlineEditActive) pull().catch(() => {}); }
+async function pullOnce() {
   if (!navigator.onLine) { _syncState = 'offline'; return false; }
   if (_outbox.length) await flush();
-  const full = !_cursor, team = currentTeam;
-  const r = await api('GET', teamBase() + '/sync?since=' + (full ? 0 : Math.max(0, _cursor - 3000)));
+  const full = !_cursor, team = currentTeam, cursorKey = teamKey('cb_cursor');
+  const r = await api('GET', teamBase() + '/sync?since=' + (full ? 0 : Math.max(0, _cursor - SYNC_OVERLAP)));
   if (team !== currentTeam) return false; // пока шёл запрос, переключились на другую команду — ответ не наш
   if (!r.ok) {
-    _syncState = r.status === 401 ? 'noauth' : r.status === 403 ? 'noteam' : r.status === 0 ? 'offline' : 'error';
+    _syncState = stateOf(r);
     return false;
   }
   let changed = false;
+  const changedIds = new Set();
   for (const kind of ['song', 'setlist']) {
     const incoming = (kind === 'song' ? r.data.songs : r.data.setlists) || [];
     if (full && kind === 'song' && !incoming.length && songsCache.length) {
@@ -406,7 +544,9 @@ async function pull() {
       // (до переноса старой базы сервер может содержать только часть библиотеки)
       const serverIds = new Set(incoming.map(x => x.id));
       const keepLocal = cacheOf(kind).filter(x => hasPending(kind, x.id) || (!x._rev && !serverIds.has(x.id)));
-      const map = new Map(incoming.filter(x => !x.deleted).map(x => [x.id, fromServer(x)]));
+      // удалённое здесь, но ещё не отправленное — не возвращаем в список
+      const gone = new Set(_outbox.filter(o => o.kind === kind && o.op === 'del').map(o => o.id));
+      const map = new Map(incoming.filter(x => !x.deleted && !gone.has(x.id)).map(x => [x.id, fromServer(x)]));
       keepLocal.forEach(x => map.set(x.id, x));
       setCache(kind, [...map.values()]);
       rebuildSnap(kind);
@@ -421,19 +561,25 @@ async function pull() {
         const fresh = fromServer(srv);
         list = i === -1 ? [fresh, ...list] : [...list.slice(0, i), fresh, ...list.slice(i + 1)];
         _snap[kind][srv.id] = itemJson(fresh);
-        if (kind === 'song') invalidateSongCache(srv.id);
+        if (kind === 'song') { invalidateSongCache(srv.id); changedIds.add(srv.id); }
         changed = true;
       }
       setCache(kind, list);
     }
   }
-  _cursor = r.data.serverTs || Date.now(); LS.set(teamKey('cb_cursor'), _cursor);
+  const cursor = _cursor = r.data.serverTs || Date.now();
   _syncState = 'ok';
   if (changed) {
-    if (full) { _renderCache.clear(); _detectedKeyCache.clear(); }
-    persistIdb('song'); persistIdb('setlist');
-    refreshVisible();
+    if (full) { _renderCache.clear(); _detectedKeyCache.clear(); _wordsCache.clear(); }
+    refreshVisible(full ? null : changedIds);
   }
+  // Курсор сохраняем только ПОСЛЕ того, как данные легли на устройство. Иначе, если приложение
+  // закрыли в этот момент (или кончилось место), изменения больше никогда бы не скачались.
+  if (changed || _idbStale) {
+    _idbStale = false;
+    await Promise.all([persistIdb('song'), persistIdb('setlist')]);
+  }
+  if (!_idbStale && team === currentTeam) LS.set(cursorKey, cursor);
   return true;
 }
 
@@ -461,26 +607,35 @@ function replaceSongInCache(song) {
 
 function startSync() {
   if (_syncInterval) clearInterval(_syncInterval);
-  _syncInterval = setInterval(() => { if (!isEditingDrawerOpen && !_inlineEditActive) pull().catch(() => {}); }, 20000);
+  _syncInterval = setInterval(autoPull, 20000);
 }
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { if (_syncInterval) { clearInterval(_syncInterval); _syncInterval = null; } }
-  else { startSync(); if (!isEditingDrawerOpen && !_inlineEditActive) pull().catch(() => {}); }
+  else if (!_noTeam) { startSync(); autoPull(); }
 });
 
 const SYNC_MSG = { noteam: 'Нет доступа к этой команде. Попросите ссылку-приглашение', empty: 'На сервере пока нет песен. Администратору: Настройки → «Перенести данные из старой базы»', offline: 'Нет интернета: работаем с сохранённой копией', noauth: 'Откройте приложение через Telegram, чтобы синхронизировать', error: 'Сервер недоступен: изменения отправятся позже' };
-async function loadData() {
+// Библиотека с устройства (мгновенно, без сети)
+async function loadLocal() {
+  const team = currentTeam;
   try {
     const [idbSongs, idbSetlists] = await Promise.all([IDB.getAllSongs(), IDB.getAllSetlists()]);
+    if (team !== currentTeam) return;
     songsCache = idbSongs; setlistsCache = idbSetlists;
+    _localLoadFailed = false;
     rebuildSnap('song'); rebuildSnap('setlist');
-    if (idbSongs.length || idbSetlists.length) refreshVisible();
-  } catch (e) { console.warn('IDB load error', e); }
+    refreshVisible();
+  } catch (e) { console.warn('IDB load error', e); _localLoadFailed = true; }
+  // Система могла очистить базу, оставив курсор: «изменения с прошлого раза» дали бы пустой список
+  if (!songsCache.length && !setlistsCache.length) _cursor = 0;
+}
+async function syncNow() {
   if (!_cursor && songsCache.length) showSyncStatus('Загружаем библиотеку…');
   const ok = await pull();
   if (ok) hideSyncStatus(); else showSyncState(_syncState, SYNC_MSG[_syncState]);
-  startSync();
+  return ok;
 }
+async function loadData() { await loadLocal(); await syncNow(); startSync(); }
 
 window.addEventListener('online', async () => {
   const ok = await pull();
@@ -507,8 +662,6 @@ let globalViewMode = GLOBAL_VIEW_MODES.includes(LS.get(GLOBAL_VIEW_KEY)) ? LS.ge
 const SONG_VIEW_KEY = 'cb_song_view';
 const songViewMap = LS.get(SONG_VIEW_KEY, {});
 const SONG_VIEW_MODES = ['inherit', 'both', 'words', 'chords'];
-const SONG_VIEW_LABELS = { inherit: 'Авто', both: 'Слова+♪', words: 'Слова', chords: 'Аккорды' };
-const SONG_VIEW_TITLES = { inherit: 'Как глобально', both: 'Слова + аккорды', words: 'Только слова', chords: 'Только аккорды' };
 
 // Песня без слов (только аккорды) по умолчанию открывается в режиме «Аккорды»
 const _wordsCache = new Map();
@@ -557,6 +710,7 @@ function applySongViewMode() {
   if (!el) return;
   el.classList.remove('mode-both', 'mode-words', 'mode-chords');
   el.classList.add('mode-' + getSongEffectiveMode(currentSongId));
+  $('song-header').dataset.mode = getSongEffectiveMode(currentSongId);
 }
 function applyGlobalViewMode() { applySongViewMode(); if (typeof scheduleFit === 'function') scheduleFit(); }
 function setGlobalViewMode(mode) {
@@ -586,17 +740,6 @@ function setSongViewMode(mode) {
   applySongViewMode(); updateSongViewModeBtn();
   if (_inlineEditActive) _ieRedraw(); else scheduleFit();
 }
-function cycleSongViewMode() {
-  const cur = songViewMap[currentSongId] || 'inherit';
-  const next = SONG_VIEW_MODES[(SONG_VIEW_MODES.indexOf(cur) + 1) % SONG_VIEW_MODES.length];
-  if (next === 'inherit') delete songViewMap[currentSongId]; else songViewMap[currentSongId] = next;
-  LS.set(SONG_VIEW_KEY, songViewMap);
-  applySongViewMode(); updateSongViewModeBtn();
-  // FIX: при смене режима во время редактирования редактор не перерисовывался
-  if (_inlineEditActive) _ieRedraw();
-  showToast(SONG_VIEW_TITLES[next]);
-}
-
 // ═══════════════════════════════════════════
 //  TRANSPOSE (делегирует движку — одна реализация на всё приложение)
 // ═══════════════════════════════════════════
@@ -606,7 +749,6 @@ function transposeLyrics(text, semis, notation) {
   if (!semis && !notation) return text;
   return text.replace(/\[([^\]]+)\]/g, (full, inner) => CE.isChord(inner.trim()) ? `[${transposeChord(inner.trim(), semis, notation)}]` : full);
 }
-function getTransposeLabel(n) { return n === 0 ? 'Ориг.' : (n > 0 ? '+' : '') + n; }
 const transposeKey = transposeChord;
 
 // ═══════════════════════════════════════════
@@ -643,7 +785,6 @@ function getSongKey(song) {
   _detectedKeyCache.set(song.id, k);
   return k;
 }
-const getDetectedKey = getSongKey;
 // Откуда взялась тональность — для подсказки музыканту
 function keySource(song) {
   const ch = lyricsChords(song.lyrics);
@@ -658,7 +799,7 @@ function sameScale(a, b) {
   const ra = NOTES.indexOf(normalizeNote(pa[1])) + (pa[2] ? 3 : 0), rb = NOTES.indexOf(normalizeNote(pb[1])) + (pb[2] ? 3 : 0);
   return ra % 12 === rb % 12;
 }
-function displayKey(song) { return transposeKey(getSongKey(song), transposeMap[song.id] || 0, getSongNotation(song.id)); }
+function displayKey(song) { return keyAt(song, transposeMap[song.id] || 0); }
 function keyForSelect(k) {
   if (!k) return 'C';
   const m = /^([A-H][b#]?)(m?)/.exec(k);
@@ -712,7 +853,7 @@ function applySingerTranspose(song, name) {
   saveTranspose(song.id, transposeOffset);
   updateSingerProfileWithKey(name, rec.recommendedKey);
   closeOverlay('overlay-singer-picker');
-  renderSongView(song);
+  renderSongView(liveSong(song));
   showToast(rec.needsTranspose ? `${name}: ${rec.recommendedKey} (сдвиг ${rec.shiftSemitones > 0 ? '+' : ''}${rec.shiftSemitones})` : `${name}: ${rec.recommendedKey} — без транспозиции`);
 }
 function renderSingerPickerList(song) {
@@ -758,12 +899,14 @@ function convertToLyrics(s) {
   if (typeof s.lyrics === 'string') return s.lyrics.replace(/\\n/g, '\n').replace(/\r/g, '');
   if (Array.isArray(s.structure)) {
     return s.structure.map(block => {
-      const label = block.type ? block.type.charAt(0).toUpperCase() + block.type.slice(1) + (block.number ? ' ' + block.number : '') : '';
+      if (!block || typeof block !== 'object') return '';
+      const type = block.type ? String(block.type) : '';
+      const label = type ? type.charAt(0).toUpperCase() + type.slice(1) + (block.number ? ' ' + block.number : '') : '';
       const chordsLine = block.chords ? String(block.chords).trim().split(/\s+/).map(c => '[' + c + ']').join(' ') : '';
-      return (label ? '[' + label + ']\n' : '') + (chordsLine ? chordsLine + '\n' : '') + (block.lines || []).join('\n');
+      return (label ? '[' + label + ']\n' : '') + (chordsLine ? chordsLine + '\n' : '') + [].concat(block.lines || []).join('\n');
     }).join('\n\n');
   }
-  if (Array.isArray(s.sections)) return s.sections.map(sec => { const l = sec.name || sec.type || ''; return (l ? '[' + l + ']\n' : '') + (sec.lyrics || sec.text || ''); }).join('\n\n');
+  if (Array.isArray(s.sections)) return s.sections.filter(Boolean).map(sec => { const l = sec.name || sec.type || ''; return (l ? '[' + l + ']\n' : '') + (sec.lyrics || sec.text || ''); }).join('\n\n');
   return '';
 }
 // Блоки: [{label, lines, repeat}]. Индексация блоков стабильна — на неё опираются
@@ -829,33 +972,6 @@ function getBlockColor(label, fallbackIdx) {
 function lineChords(line) { return [...String(line).matchAll(/\[([^\]]+)\]/g)].map(m => m[1].trim()).filter(c => CE.isChord(c)); }
 function lineLyric(line) { return String(line).replace(/\[[^\]]+\]/g, '').trim(); }
 
-function isAllSingleChordNoText(lines) {
-  const chordLines = lines.filter(l => lineChords(l).length);
-  return chordLines.length > 0 && chordLines.every(l => lineChords(l).length === 1 && !lineLyric(l)) && lines.every(l => !lineLyric(l) || lineChords(l).length);
-}
-function collapseRepeatingLines(lines) {
-  const result = [];
-  let i = 0;
-  while (i < lines.length) {
-    const cur = lines[i].trim();
-    if (!cur) { i++; continue; }
-    let count = 1;
-    while (i + count < lines.length && lines[i + count].trim() === cur) count++;
-    result.push({ line: lines[i], count });
-    i += count;
-  }
-  return result;
-}
-function renderLineWithRepeat(line, count) {
-  const chords = lineChords(line);
-  const lyric = lineLyric(line);
-  if (!chords.length && !lyric) return '';
-  const rep = count > 1 ? `<span class="repeat-badge" style="margin-left:6px">×${count}</span>` : '';
-  let inner = '';
-  if (chords.length) inner += `<div class="chord-row">${chords.map(c => `<span class="chord-badge">${escapeHtml(c)}</span>`).join('')}${lyric ? '' : rep}</div>`;
-  if (lyric) inner += `<div class="lyric-line">${escapeHtml(lyric)}${rep}</div>`;
-  return `<div class="ie-line-wrap">${inner}</div>`;
-}
 function renderBlockLabel(label, repeat) {
   if (!label) return '';
   return `<div class="block-label-card">${escapeHtml(label)}${repeat > 1 ? `<span class="block-repeat-badge">×${repeat}</span>` : ''}</div>`;
@@ -884,10 +1000,13 @@ function renderChordWords(item, tr, fmt) {
   if (at.has(text.length) && text.length) at.get(text.length).forEach(ch => segs.push({ w: w, chord: ch, t: '' }));
   // аккорд шире слова выступает над следующим словом, если там нет своего аккорда — текст не раздвигается
   segs.forEach((sg, i) => { sg.free = !!sg.chord && !!sg.t && i + 1 < segs.length && !segs[i + 1].chord; });
+  // Слово без своего аккорда не резервирует место сверху: перенесённый хвост строки не отрывается от неё
+  const withChord = new Set(segs.filter(sg => sg.chord).map(sg => sg.w));
   let html = '', cur = -1;
   segs.forEach(sg => {
     if (sg.w !== cur) { if (cur >= 0) html += '</span>'; html += '<span class="cl-w">'; cur = sg.w; }
-    html += `<span class="cl-s"><b class="cl-c${sg.free ? ' cl-free' : ''}">${sg.chord ? fmt(sg.chord) : ''}</b><span class="cl-t">${escapeHtml(sg.t)}</span></span>`;
+    const slot = withChord.has(sg.w) ? `<b class="cl-c${sg.free ? ' cl-free' : ''}">${sg.chord ? fmt(sg.chord) : ''}</b>` : '';
+    html += `<span class="cl-s">${slot}<span class="cl-t">${escapeHtml(sg.t)}</span></span>`;
   });
   return html + (cur >= 0 ? '</span>' : '');
 }
@@ -896,10 +1015,10 @@ function renderMixedBlock(song, b, i, tr, opt) {
   const fmt = (opt && opt.fmt) || escapeHtml, keyNote = (opt && opt.keyNote) || '';
   if (!b.lines.some(l => l.trim()) && !b.label) return '';
   const color = getBlockColor(b.label, i);
-  const collapsed = isCollapsed(song.id, 'm' + i, false);
-  const colBtn = `<button class="block-collapse-btn" data-ck="m${i}" aria-label="Свернуть блок">▼</button>`;
-  const head = `<div class="block-header-row">${renderBlockLabel(b.label, b.repeat) || '<span></span>'}${keyNote}${colBtn}</div>`;
   const items = CE.chordLines(b.lines);
+  const ck = 'm:' + ((opt && opt.ck) || i), collapsed = isCollapsed(song.id, ck, false, 'm' + i);
+  const first = items.find(it => it.text); // подсказка в свёрнутой части: первые слова
+  const head = `<div class="block-header-row">${renderBlockLabel(b.label, b.repeat) || '<span></span>'}${keyNote}${first ? `<span class="block-peek" aria-hidden="true" data-peek="${escapeHtml(first.text)}"></span>` : ''}${collapseBtn(ck, collapsed)}</div>`;
   const badges = cs => cs.map(c => `<span class="chord-badge">${fmt(tr(c.chord))}</span>`).join('');
   let body;
   if (items.length && items.every(it => !it.text && it.chords.length === 1 && it.repeat === 1)) {
@@ -919,7 +1038,7 @@ function renderMixedBlock(song, b, i, tr, opt) {
       return `<div class="ie-line-wrap"><div class="cl-line">${renderChordWords(it, tr, fmt)}${rep}</div></div>`;
     }).join('');
   }
-  return `<div class="song-card-block${collapsed ? ' block-collapsed' : ''}" style="--block-color:${color}">${head}<div class="block-chords">${body}</div></div>`;
+  return `<div class="song-card-block${collapsed ? ' block-collapsed' : ''}" data-b="${i}" style="--block-color:${color}">${head}<div class="block-chords">${body}</div></div>`;
 }
 function countBlockLines(block) {
   let n = 0;
@@ -1005,6 +1124,7 @@ function renderChordsOnly(song, blocks, transpose, notation, kv) {
   const items = CE.resolveArrangement(song.arrangement, blocks, analysis);
   const custom = !!(song.arrangement && song.arrangement.length) && !CE.isDefaultArrangement(song.arrangement, blocks, analysis);
   const shown = new Map(); // sig → label первого показа
+  const keys = CE.blockKeys(blocks), seenRef = {};
   const chart = CE.songChart(analysis, items);
   // буквы у квадратов в подробном виде — только если в песне есть повторяющиеся квадраты
   const showLetters = chart.patterns.length >= 2 && chart.patterns.some(p => p.uses > 1);
@@ -1024,13 +1144,14 @@ function renderChordsOnly(song, blocks, transpose, notation, kv) {
     const firstLabel = shown.get(a.sig);
     const isRepeat = firstLabel !== undefined;
     if (!isRepeat) shown.set(a.sig, a.label || 'выше');
-    const collapsed = isCollapsed(song.id, 'a' + i, isRepeat);
+    const nth = seenRef[it.bi] = (seenRef[it.bi] || 0) + 1;
+    const ck = 'a:' + keys[it.bi] + ':' + nth, collapsed = isCollapsed(song.id, ck, isRepeat, 'a' + i);
     const note = isRepeat ? `<span class="cs-repeat-note">как ${escapeHtml(firstLabel)}</span>` : '';
     const times = it.repeat > 1 ? `<span class="cs-times-badge">×${it.repeat}</span>` : '';
     const manual = a.manual ? '<span class="cs-manual-dot" title="Ручная раскладка">свои квадраты</span>' : '';
     const label = `<span class="chords-only-label">${escapeHtml(a.label || (a.bi === 0 ? 'Начало' : 'Без метки'))}</span>${kv.keyNote ? kv.keyNote(it.bi) : ''}`;
     return `<div class="chords-only-block${isRepeat ? ' is-repeat' : ''}${collapsed ? ' block-collapsed' : ''}" id="co-item-${i}" data-orig-bi="${it.bi}" style="--block-color:${color}">
-      <div class="chords-only-header">${label}${times}${note}${manual}<button class="block-collapse-btn" data-ck="a${i}" aria-label="Свернуть часть">▼</button></div>
+      <div class="chords-only-header">${label}${times}${note}${manual}${collapseBtn(ck, collapsed)}</div>
       <div class="chords-only-rows-wrap">${CE.squaresToHtml(a.squares, { letters, colors, map: kv.map ? kv.map(it.bi) : null })}</div></div>`;
   }).join('');
   // Нет краткой схемы (меньше двух разных квадратов) — подробный вид показываем всегда,
@@ -1054,7 +1175,7 @@ function renderChart(chart, map) {
 const _renderCache = new Map();
 const RENDER_CACHE_MAX = 30;
 function renderSongContent(song, transpose) {
-  const notation = getSongNotation(song.id);
+  const notation = notationAt(song, transpose);
   const deg = !!appSettings.degrees;
   const cacheKey = song.id + ':' + transpose + ':' + (notation || 'x') + ':' + (twoColAllowed() ? 2 : 1) + ':' + (deg ? 'd' + (appSettings.minorFrom || 't') : 'l');
   if (_renderCache.has(cacheKey)) return _renderCache.get(cacheKey);
@@ -1063,7 +1184,8 @@ function renderSongContent(song, transpose) {
   const blocks0 = transpose || notation ? parseSong(song.lyrics, 0) : blocks;
   const tr = transpose || notation ? (c => transposeChord(c, transpose, notation)) : (c => c);
   const kv = songKeyView(song, blocks0, transpose, notation, deg);
-  const html = splitBlocksToColumns(blocks0, (b, i) => renderMixedBlock(song, b, i, kv.map ? (c => kv.map(i)(tr(c))) : tr, { fmt: deg ? CE.chordHtml : null, keyNote: kv.keyNote(i) }))
+  const keys = CE.blockKeys(blocks0);
+  const html = splitBlocksToColumns(blocks0, (b, i) => renderMixedBlock(song, b, i, kv.map ? (c => kv.map(i)(tr(c))) : tr, { fmt: deg ? CE.chordHtml : null, keyNote: kv.keyNote(i), ck: keys[i] }))
     + renderChordsOnly(song, blocks, transpose, notation, kv);
   if (_renderCache.size >= RENDER_CACHE_MAX) _renderCache.delete(_renderCache.keys().next().value);
   _renderCache.set(cacheKey, html);
@@ -1092,17 +1214,44 @@ function invalidateSongCache(songId) {
 //  COLLAPSE — состояние «свёрнут» хранится как отличие от значения по умолчанию
 //  (повторные блоки в режиме «Аккорды» по умолчанию свёрнуты)
 // ═══════════════════════════════════════════
+// Хранится явный выбор { ключ части: свёрнута ли }. Ключ — название части, а не её номер:
+// добавили куплет или поменяли порядок — свёрнутым остаётся то, что сворачивали.
+// legacy — старый формат (номера частей), переносится при первом показе песни.
 const _collapsedCache = {};
+const _tempOpen = new Set(); // раскрыто переходом к части — до ухода из песни
 function getCollapsed(songId) {
-  if (!_collapsedCache[songId]) _collapsedCache[songId] = new Set((LS.get('cb_collapsed_' + songId, []) || []).map(String));
+  if (!_collapsedCache[songId]) {
+    const v = LS.get('cb_collapsed_' + songId, null);
+    _collapsedCache[songId] = Array.isArray(v) ? { map: {}, legacy: new Set(v.map(String)) } : { map: v || {}, legacy: new Set() };
+  }
   return _collapsedCache[songId];
 }
-function toggleCollapsed(songId, ck) {
-  const set = getCollapsed(songId); ck = String(ck);
-  if (set.has(ck)) set.delete(ck); else set.add(ck);
-  LS.set('cb_collapsed_' + songId, [...set]);
+function setCollapsed(songId, ck, on) {
+  const st = getCollapsed(songId);
+  st.map[ck] = !!on; _tempOpen.delete(ck);
+  LS.set('cb_collapsed_' + songId, st.map);
 }
-function isCollapsed(songId, ck, byDefault) { return getCollapsed(songId).has(String(ck)) !== !!byDefault; }
+function isCollapsed(songId, ck, byDefault, legacyKey) {
+  const st = getCollapsed(songId);
+  if (legacyKey && st.legacy.delete(legacyKey) && !(ck in st.map)) setCollapsed(songId, ck, !byDefault);
+  if (_tempOpen.has(ck)) return false;
+  return ck in st.map ? st.map[ck] : !!byDefault;
+}
+const collapseBtn = (ck, collapsed) => `<button class="block-collapse-btn" data-ck="${escapeHtml(ck)}" aria-expanded="${!collapsed}" aria-label="${collapsed ? 'Развернуть' : 'Свернуть'} часть"><svg class="ico"><use href="#i-down"/></svg></button>`;
+function setBlockCollapsed(songId, block, on) {
+  const btn = block.querySelector('.block-collapse-btn'); if (!btn) return;
+  setCollapsed(songId, btn.dataset.ck, on);
+  block.classList.toggle('block-collapsed', on);
+  btn.setAttribute('aria-expanded', String(!on)); btn.setAttribute('aria-label', (on ? 'Развернуть' : 'Свернуть') + ' часть');
+}
+// Все части текущего вида: свернуть или развернуть разом
+const _foldable = () => [...document.querySelectorAll($('song-content-area').classList.contains('mode-chords') ? '.chords-only-block' : '.song-card-block')].filter(b => b.querySelector('.block-collapse-btn'));
+const allFolded = () => { const l = _foldable(); return l.length > 0 && l.every(b => b.classList.contains('block-collapsed')); };
+function foldAll() {
+  const on = !allFolded();
+  _foldable().forEach(b => setBlockCollapsed(currentSongId, b, on));
+  invalidateSongCache(currentSongId); scheduleFit();
+}
 
 // ═══════════════════════════════════════════
 //  VIRTUAL SCROLL
@@ -1112,8 +1261,6 @@ const VIRTUAL = (() => {
   const OVERSCAN = 6;
   let _list = [], _container = null, _scrollHandler = null, _resizeOb = null;
   function onClick(e) {
-    const tagEl = e.target.closest('[data-tag-filter]');
-    if (tagEl) { e.stopPropagation(); setTagFilter(tagEl.dataset.tagFilter); return; }
     const card = e.target.closest('.song-card');
     if (card) openSong(card.dataset.id);
   }
@@ -1159,7 +1306,7 @@ function renderSongCard(s) {
   const meta = [];
   if (s.artist) meta.push(escapeHtml(s.artist));
   if (s.bpm) meta.push(`${s.bpm} BPM`);
-  (s.tags || []).forEach(t => meta.push(`<span class="tag" data-tag-filter="${escapeHtml(t)}">${escapeHtml(t)}</span>`));
+  (s.tags || []).forEach(t => meta.push(`<span class="tag">${escapeHtml(t)}</span>`));
   return `<div class="song-card" data-id="${escapeHtml(s.id)}">
     <div class="song-card-info"><div class="song-card-title">${escapeHtml(s.title || 'Без названия')}</div>
     <div class="song-card-meta">${meta.join(', ')}</div></div>
@@ -1173,7 +1320,12 @@ function renderSongCard(s) {
 const PAGE_DEPTH = { songs: 0, setlists: 0, 'setlist-view': 1, 'song-view': 2 };
 let _shownPage = 'songs';
 let _pageSwitchToken = 0;
+// Где остановились на каждом экране: возврат из песни не бросает в начало списка
+const _pageScroll = {};
+let _songScrollTo = 0; // куда прокрутить открываемую песню (возврат в приложение)
+function rememberScroll() { if (currentPage !== 'song-view') _pageScroll[currentPage] = window.scrollY || 0; }
 function showPage(name) {
+  if (_shownPage === currentPage) rememberScroll();
   const prev = _shownPage;
   const goingBack = (PAGE_DEPTH[name] ?? 0) < (PAGE_DEPTH[prev] ?? 0);
   const prevEl = $('page-' + prev), nextEl = $('page-' + name);
@@ -1190,6 +1342,9 @@ function showPage(name) {
     if (goingBack) nextEl.classList.add('slide-back');
     _shownPage = name;
     applyPageUI(name);
+    if (name === 'song-view') { window.scrollTo(0, _songScrollTo); _songScrollTo = 0; }
+    else if (prev !== name) window.scrollTo(0, _pageScroll[name] || 0);
+    saveSession();
   };
   if (prevEl && prevEl.classList.contains('active') && prev !== name) {
     prevEl.classList.add(goingBack ? 'slide-out-right' : 'slide-out-left');
@@ -1201,13 +1356,14 @@ function applyPageUI(name) {
   $('search-wrap').style.display = name === 'songs' ? '' : 'none';
   $('search-stats').style.display = name === 'songs' ? '' : 'none';
   $('sort-chips').style.display = name === 'songs' ? 'flex' : 'none';
-  if (name !== 'songs') $('tag-filter-bar').style.display = 'none'; else renderTagFilterBar();
+  if (name === 'songs') renderTagFilterBar();
   $('fab-btn').style.display = isList ? '' : 'none';
   document.querySelector('.bottom-nav').style.display = isList ? '' : 'none';
   $('back-btn').style.display = isList ? 'none' : '';
   document.body.classList.toggle('page-list', isList);
   if (isList) $('header-actions').innerHTML = '';
-  if (name !== 'song-view') $('perf-nav-buttons').classList.remove('show');
+  if (name !== 'song-view') { performanceMode = false; $('perf-nav-buttons').classList.remove('show'); document.body.classList.remove('performing'); }
+  updateBackButton(); keepAwake();
   document.querySelectorAll('.nav-btn[data-page]').forEach(b => b.classList.toggle('active', b.dataset.page === name));
   if (name === 'song-view') scheduleFit(); // экран стал видимым — теперь ширину можно измерить
   if (name === 'songs') { $('header-title').textContent = 'Песни'; renderSongs($('search-input').value); }
@@ -1221,27 +1377,45 @@ function applyPageUI(name) {
 let _renderSongsSeq = 0;
 let _sortMode = LS.get('cb_sort', 'recent');
 let _activeTagFilter = null;
-function searchSongs(query) {
-  const ql = String(query || '').trim().toLowerCase();
+// Когда песню открывали: «Недавние» = открытые или изменённые недавно. Порядок берётся на
+// момент запуска, чтобы список не перестраивался под пальцем после каждого возврата.
+const _opened = LS.get('cb_opened', {}) || {}, _openedAtStart = { ..._opened };
+function markOpened(id) {
+  _opened[id] = Date.now();
+  const ids = Object.keys(_opened);
+  if (ids.length > 300) ids.sort((a, b) => _opened[a] - _opened[b]).slice(0, ids.length - 300).forEach(k => delete _opened[k]);
+  LS.set('cb_opened', _opened);
+}
+const _recency = s => Math.max(s.updatedAt || 0, _openedAtStart[s.id] || 0);
+const normText = t => String(t || '').toLowerCase().replace(/ё/g, 'е').replace(/[^\p{L}\p{N}#]+/gu, ' ').trim();
+const _searchIndex = new WeakMap(); // объект песни меняется при каждой правке — индекс всегда свежий
+function searchIndex(s) {
+  let x = _searchIndex.get(s);
+  if (!x) { x = { t: normText(s.title), a: normText(s.artist), g: (s.tags || []).map(normText).join(' '), l: normText(lineLyric(s.lyrics || '')) }; _searchIndex.set(s, x); }
+  return x;
+}
+function searchSongs(query, anyTag) {
+  const ql = normText(query);
   let list = songsCache.slice();
-  if (_activeTagFilter) list = list.filter(s => (s.tags || []).includes(_activeTagFilter));
+  if (_activeTagFilter && !anyTag) list = list.filter(s => (s.tags || []).includes(_activeTagFilter));
   if (!ql) {
     if (_sortMode === 'alpha') list.sort((a, b) => (a.title || '').localeCompare(b.title || '', 'ru'));
-    else list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    else list.sort((a, b) => _recency(b) - _recency(a));
     return list;
   }
-  const scored = [];
+  const scored = [], words = ql.split(' ');
   for (const s of list) {
-    const title = (s.title || '').toLowerCase();
+    const x = searchIndex(s);
     let score = -1;
-    if (title.startsWith(ql)) score = 0;
-    else if (title.includes(ql)) score = 1;
-    else if ((s.artist || '').toLowerCase().includes(ql)) score = 2;
-    else if ((s.tags || []).some(t => String(t).toLowerCase().includes(ql))) score = 3;
-    else if (ql.length >= 3 && lineLyric(s.lyrics || '').toLowerCase().includes(ql)) score = 4;
+    if (x.t.startsWith(ql)) score = 0;
+    else if (x.t.includes(ql)) score = 1;
+    else if (x.a.includes(ql)) score = 2;
+    else if (words.length > 1 && words.every(w => (x.t + ' ' + x.a).includes(w))) score = 2; // «автор название» в любом порядке
+    else if (x.g.includes(ql)) score = 3;
+    else if (ql.length >= 3 && x.l.includes(ql)) score = 4;
     if (score >= 0) scored.push([score, s]);
   }
-  scored.sort((a, b) => a[0] - b[0] || (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+  scored.sort((a, b) => a[0] - b[0] || _recency(b[1]) - _recency(a[1]));
   return scored.map(x => x[1]);
 }
 // FIX: поиск идёт по songsCache в памяти (раньше — по IndexedDB, которая могла
@@ -1263,19 +1437,40 @@ function renderSongs(filter = '') {
   if (_noTeam) { VIRTUAL.destroy(); container.style.height = ''; container.innerHTML = noTeamHtml(); $('search-stats').textContent = ''; return; }
   const list = searchSongs(filter);
   if (seq !== _renderSongsSeq) return;
+  if (!filter) renderTagFilterBar(); // теги появляются сразу после загрузки и сохранения песни
   const statsEl = $('search-stats');
-  statsEl.textContent = filter ? (list.length ? `Найдено: ${list.length}` : 'Ничего не найдено') : `${songsCache.length} ${plural(songsCache.length, 'песня', 'песни', 'песен')}`;
+  $('search-clear').style.display = $('search-input').value ? '' : 'none';
+  statsEl.textContent = !songsCache.length ? '' : filter || _activeTagFilter ? (list.length ? `Найдено: ${list.length}` : 'Ничего не найдено') : `${songsCache.length} ${plural(songsCache.length, 'песня', 'песни', 'песен')}`;
   if (!list.length) {
     VIRTUAL.destroy();
     container.style.height = '';
-    container.innerHTML = `<div class="empty"><div class="empty-icon">🎸</div><p>${filter ? 'Ничего не найдено' : 'Добавьте первую песню!'}</p></div>`;
+    container.innerHTML = emptySongsHtml(String(filter).trim());
     return;
   }
-  if (container.querySelector('.empty')) container.innerHTML = '';
+  if (container.querySelector('.empty')) { container.innerHTML = ''; delete container.dataset.vkey; }
   VIRTUAL.mount(container);
   VIRTUAL.bump();
   VIRTUAL.setList(list);
 }
+// Пустой список: загрузка, ошибка, ничего не найдено и «песен ещё нет» — это разные состояния
+let _booting = true;
+function emptySongsHtml(q) {
+  const box = (icon, text, btns) => `<div class="empty"><div class="empty-icon">${icon}</div><p>${text}</p>${btns ? `<div class="empty-actions">${btns}</div>` : ''}</div>`;
+  if (!songsCache.length) {
+    if (_booting) return box('⏳', 'Загружаем песни…');
+    if (_syncState !== 'ok' && _syncState !== 'empty') return box('📡', _syncState === 'noauth' ? SYNC_MSG.noauth : 'Не удалось загрузить песни', '<button class="ctrl-btn" data-empty="retry">Повторить</button>');
+    return box('🎸', 'Добавьте первую песню!', '<button class="ctrl-btn" data-empty="add">Добавить песню</button>');
+  }
+  return box('🔍', q ? `По запросу «${escapeHtml(q)}» ничего не найдено` : 'С этим тегом песен нет',
+    (_activeTagFilter ? '<button class="ctrl-btn" data-empty="alltags">Искать без тега</button>' : '') + (q ? '<button class="ctrl-btn" data-empty="add">Добавить такую песню</button>' : ''));
+}
+$('songs-container').addEventListener('click', async e => {
+  const b = e.target.closest('[data-empty]'); if (!b) return;
+  const act = b.dataset.empty;
+  if (act === 'alltags') setTagFilter(_activeTagFilter);
+  else if (act === 'add') openAddSong($('search-input').value.trim());
+  else { b.disabled = true; await syncNow(); startSync(); renderSongs($('search-input').value); }
+});
 function plural(n, one, few, many) {
   const m10 = n % 10, m100 = n % 100;
   if (m10 === 1 && m100 !== 11) return one;
@@ -1284,38 +1479,50 @@ function plural(n, one, few, many) {
 }
 function setTagFilter(tag) {
   _activeTagFilter = _activeTagFilter === tag ? null : tag;
+  window.scrollTo(0, 0);
   renderTagFilterBar();
   renderSongs($('search-input').value);
 }
+// Все теги библиотеки рядом с сортировкой: видно, что они есть, и включаются одним тапом
 function renderTagFilterBar() {
-  const bar = $('tag-filter-bar');
-  if (!_activeTagFilter || currentPage !== 'songs') { bar.style.display = 'none'; return; }
-  bar.style.display = 'flex';
-  bar.innerHTML = '';
-  const tagEl = document.createElement('span'); tagEl.className = 'tag'; tagEl.style.cssText = 'font-size:12px;padding:4px 10px'; tagEl.textContent = '🏷 ' + _activeTagFilter;
-  const clear = document.createElement('button'); clear.className = 'tag-filter-clear'; clear.textContent = '✕ Сбросить';
-  clear.addEventListener('click', () => setTagFilter(_activeTagFilter));
-  bar.append(tagEl, clear);
+  const count = new Map();
+  songsCache.forEach(s => (s.tags || []).forEach(t => count.set(t, (count.get(t) || 0) + 1)));
+  if (_activeTagFilter && !count.has(_activeTagFilter)) _activeTagFilter = null;
+  const tags = [...count.keys()].sort((a, b) => count.get(b) - count.get(a)).slice(0, 20);
+  $('tag-filter-bar').innerHTML = tags.map(t => `<button class="sort-chip tag-chip${t === _activeTagFilter ? ' active' : ''}" data-tag="${escapeHtml(t)}" aria-pressed="${t === _activeTagFilter}">${escapeHtml(t)}</button>`).join('');
 }
+$('tag-filter-bar').addEventListener('click', e => { const b = e.target.closest('[data-tag]'); if (b) setTagFilter(b.dataset.tag); });
 function openSong(id, ctx) {
   const song = songsCache.find(s => s.id === id);
   if (!song) { showToast('Песня не найдена'); return; }
   currentSongId = song.id;
   transposeOffset = transposeMap[song.id] || 0;
   setlistContext = ctx || null;
-  _chartTemp = null;
-  renderSongView(song);
+  _chartTemp = null; _tempOpen.clear();
+  rememberScroll(); markOpened(song.id);
+  renderSongView(song, null, true);
+  $('song-header').classList.remove('sv-hidden'); _svHeaderHidden = false;
   showPage('song-view');
+  offerEditDraft(song);
 }
 
 // ═══════════════════════════════════════════
 //  SONG VIEW
 // ═══════════════════════════════════════════
 let _swipeController = null;
-function renderSongView(song, animDir) {
-  const currentKey = transposeKey(getSongKey(song), transposeOffset, getSongNotation(song.id));
+// Текущая версия песни: у экрана мог остаться объект со старой ревизией
+const liveSong = song => songsCache.find(s => s.id === song.id) || song;
+const isSongOpen = id => currentPage === 'song-view' && currentSongId === id;
+// Перерисовать открытую песню, не сбивая место, где читает музыкант
+function rerenderCurrentSong() {
+  const s = songsCache.find(x => x.id === currentSongId);
+  if (s) renderSongView(s, null, true);
+}
+function renderSongView(song, animDir, keepScroll) {
+  const currentKey = keyAt(song, transposeOffset);
   $('header-title').textContent = song.title;
   $('header-actions').innerHTML = `
+    <button class="icon-btn" id="song-perf-btn" aria-label="Режим выступления" title="Режим выступления"><svg class="ico"><use href="#i-stage"/></svg></button>
     <button class="icon-btn ${_inlineEditActive ? 'active' : ''}" id="song-inline-edit-btn" aria-label="Редактировать"><svg class="ico"><use href="#i-edit"/></svg></button>
     <button class="icon-btn" id="song-overflow-btn" aria-label="Ещё"><svg class="ico"><use href="#i-more"/></svg></button>`;
   let navBar = '';
@@ -1323,7 +1530,7 @@ function renderSongView(song, animDir) {
     const idx = setlistContext.index, total = setlistContext.songs.length;
     navBar = `<div class="setlist-nav-bar">
       <button class="snav-btn ${idx > 0 ? '' : 'disabled'}" id="snav-prev" aria-label="Предыдущая"><svg class="ico"><use href="#i-left"/></svg></button>
-      <span class="snav-label">${idx + 1} из ${total}</span>
+      <span class="snav-label">${idx + 1} из ${total}${nextInSetlist() ? ' · дальше: ' + escapeHtml(nextInSetlist().title) : ''}</span>
       <button class="snav-btn ${idx < total - 1 ? '' : 'disabled'}" id="snav-next" aria-label="Следующая"><svg class="ico"><use href="#i-right"/></svg></button></div>`;
   }
   const lock = _inlineEditActive ? 'disabled' : '';
@@ -1331,13 +1538,13 @@ function renderSongView(song, animDir) {
     <div class="song-view-controls">
       <div class="transpose-block">
         <button class="transpose-btn" id="tr-down" aria-label="Понизить на полтона" ${lock}>−</button>
-        <div class="transpose-val${appSettings.degrees ? ' is-degrees' : ''}" id="tr-val" title="Тональность: ступени, оригинал">${appSettings.degrees ? '<span class="deg-one">1=</span>' : ''}${escapeHtml(currentKey)}<small>${transposeOffset ? (transposeOffset > 0 ? '+' : '') + transposeOffset : 'ориг.'}</small></div>
+        <div class="transpose-val${appSettings.degrees ? ' is-degrees' : ''}" id="tr-val" role="button" aria-label="Выбрать тональность">${appSettings.degrees ? '<span class="deg-one">1=</span>' : ''}${escapeHtml(currentKey)}<small>${transposeOffset ? (transposeOffset > 0 ? '+' : '') + transposeOffset : 'ориг.'}</small></div>
         <button class="transpose-btn" id="tr-up" aria-label="Повысить на полтона" ${lock}>+</button>
       </div>
       <div class="mode-seg" id="song-view-mode-btn" role="group" aria-label="Режим просмотра">
         <button data-mode="words">Слова</button><button data-mode="both">Оба</button><button data-mode="chords">Аккорды</button>
       </div>
-    </div>${navBar}`;
+    </div>${navBar}${partStripHtml(song)}`;
 
   const inner = $('song-content-inner');
   inner.className = ''; inner.style.transform = ''; inner.style.opacity = '';
@@ -1352,33 +1559,25 @@ function renderSongView(song, animDir) {
     inner.style.transition = '';
     inner.innerHTML = renderSongContent(song, transposeOffset);
   }
+  if (nextInSetlist()) inner.insertAdjacentHTML('beforeend', `<button class="next-song-btn" data-next-song><span>Дальше</span><b>${escapeHtml(nextInSetlist().title)}</b><svg class="ico"><use href="#i-right"/></svg></button>`);
   applySongViewMode();
   updateSongViewModeBtn();
   applyChartView();
   scheduleFit();
 
-  const transposeBy = d => {
-    if (_inlineEditActive) { showToast('Транспонирование недоступно во время редактирования'); return; }
-    transposeOffset += d; if (transposeOffset > 11) transposeOffset -= 12; if (transposeOffset < -11) transposeOffset += 12;
-    saveTranspose(song.id, transposeOffset); renderSongView(song);
-  };
   $('song-view-mode-btn').addEventListener('click', e => { const b = e.target.closest('[data-mode]'); if (b) setSongViewMode(b.dataset.mode); });
   $('tr-up').addEventListener('click', () => transposeBy(1));
   $('tr-down').addEventListener('click', () => transposeBy(-1));
-  // FIX: dblclick не работает на телефонах — сброс транспозиции одиночным тапом по тональности
-  // тап по тональности: вернуть оригинал / ступени / как определена тональность
-  $('tr-val').addEventListener('click', e => {
-    if (_inlineEditActive) return;
-    e.stopPropagation();
-    const origKey = transposeKey(getSongKey(song), 0, getSongNotation(song.id));
-    openMenu(e.currentTarget, [
-      { label: 'Тональность песни: ' + origKey + (keySource(song) ? ' · ' + keySource(song) : ''), disabled: true },
-      transposeOffset && { label: 'Вернуть оригинальную (' + origKey + ')', onClick: () => { transposeOffset = 0; saveTranspose(song.id, 0); renderSongView(song); showToast('Оригинальная тональность'); } },
-      { label: appSettings.degrees ? 'Аккорды буквами (G C D)' : 'Ступени вместо аккордов (1 4 5)', onClick: () => setDegreesMode(!appSettings.degrees) },
-    ].filter(Boolean));
+  $('tr-val').addEventListener('click', () => { if (!_inlineEditActive) openKeySheet(liveSong(song)); });
+  $('song-perf-btn').addEventListener('click', () => { if (_inlineEditActive) { showToast('Сначала сохраните или отмените редактирование'); return; } setPerforming(true); });
+  const strip = $('part-strip');
+  if (strip) strip.addEventListener('click', e => {
+    if (e.target.closest('[data-fold-all]')) { foldAll(); return; }
+    const b = e.target.closest('[data-goto-b]');
+    if (b) goToBlock(song.id, document.querySelector(`#song-content-inner .song-card-block[data-b="${b.dataset.gotoB}"]`));
   });
-  $('song-inline-edit-btn').addEventListener('click', () => toggleInlineEdit(song));
-  $('song-overflow-btn').addEventListener('click', e => { e.stopPropagation(); showSongOverflowMenu(song, e.currentTarget); });
+  $('song-inline-edit-btn').addEventListener('click', () => toggleInlineEdit(liveSong(song)));
+  $('song-overflow-btn').addEventListener('click', e => { e.stopPropagation(); showSongOverflowMenu(liveSong(song), e.currentTarget); });
   if (setlistContext) {
     if (setlistContext.index > 0) $('snav-prev').addEventListener('click', () => navigateSetlistSong(-1));
     if (setlistContext.index < setlistContext.songs.length - 1) $('snav-next').addEventListener('click', () => navigateSetlistSong(1));
@@ -1387,68 +1586,169 @@ function renderSongView(song, animDir) {
   initSongSwipe();
   initSongContentClicks(song);
   if (_inlineEditActive && _inlineEditSong && _inlineEditSong.id === song.id) _ieRedraw();
-  else { window.scrollTo(0, 0); }
-  $('song-header').classList.remove('sv-hidden');
-  _svHeaderHidden = false;
+  else if (!keepScroll) window.scrollTo(0, 0);
+  if (!keepScroll) { $('song-header').classList.remove('sv-hidden'); _svHeaderHidden = false; }
   _svLastScrollY = window.scrollY || 0;
 }
 
-function renderPerfNav(song) {
-  const el = $('perf-nav-buttons');
-  const active = performanceMode && !!setlistContext && !_inlineEditActive;
-  $('song-header').classList.toggle('perf-active', active);
-  if (!active) { el.classList.remove('show'); el.innerHTML = ''; return; }
-  const i = setlistContext.index, n = setlistContext.songs.length;
-  el.innerHTML = `<button class="perf-nav-btn ${i > 0 ? '' : 'disabled'}" id="perf-prev" aria-label="Предыдущая"><svg class="ico"><use href="#i-up"/></svg></button>
-    <div class="perf-nav-pos" id="perf-pos" title="Выключить режим выступления">${i + 1}/${n}</div>
-    <button class="perf-nav-btn ${i < n - 1 ? '' : 'disabled'}" id="perf-next" aria-label="Следующая"><svg class="ico"><use href="#i-down"/></svg></button>`;
-  el.classList.add('show');
-  if (i > 0) $('perf-prev').addEventListener('click', () => navigateSetlistSong(-1));
-  if (i < n - 1) $('perf-next').addEventListener('click', () => navigateSetlistSong(1));
-  $('perf-pos').addEventListener('click', () => { performanceMode = false; renderSongView(song); showToast('Режим выступления выключен'); });
+// Быстрый переход к части песни (в режиме «Аккорды» для этого есть карта песни)
+function partStripHtml(song) {
+  const blocks = parseSong(song.lyrics, 0);
+  const parts = blocks.map((b, i) => ({ i, label: b.label, c: getBlockColor(b.label, i) })).filter(p => p.label);
+  if (parts.length < 3) return '';
+  return `<div class="part-strip" id="part-strip"><div class="part-strip-scroll">${parts.map(p => `<button data-goto-b="${p.i}" style="--c:${p.c}">${escapeHtml(p.label)}</button>`).join('')}</div>
+    <button class="part-fold" data-fold-all aria-label="Свернуть или развернуть все части" title="Свернуть или развернуть все части"><svg class="ico"><use href="#i-fold"/></svg></button></div>`;
+}
+function nextInSetlist() {
+  if (!setlistContext) return null;
+  for (let i = setlistContext.index + 1; i < setlistContext.songs.length; i++) { const s = songsCache.find(x => x.id === setlistContext.songs[i]); if (s) return s; }
+  return null;
+}
+function transposeBy(d) {
+  if (_inlineEditActive) { showToast('Транспонирование недоступно во время редактирования'); return; }
+  let t = transposeOffset + d; if (t > 11) t -= 12; if (t < -11) t += 12;
+  setTransposeOffset(t);
+}
+function setTransposeOffset(t) {
+  transposeOffset = t;
+  saveTranspose(currentSongId, t); rerenderCurrentSong();
 }
 
-// Автоскрытие панели при прокрутке вниз (как в читалках)
-let _svLastScrollY = 0, _svHeaderHidden = false;
-function _svTick() {
-  if (currentPage === 'song-view' && !_inlineEditActive) {
-    const header = $('song-header');
-    const y = window.scrollY || 0;
-    const delta = y - _svLastScrollY;
-    if (y < 40) { if (_svHeaderHidden) { header.classList.remove('sv-hidden'); _svHeaderHidden = false; } }
-    else if (delta > 4 && !_svHeaderHidden) { header.classList.add('sv-hidden'); _svHeaderHidden = true; }
-    else if (delta < -4 && _svHeaderHidden) { header.classList.remove('sv-hidden'); _svHeaderHidden = false; }
-    _svLastScrollY = y;
-  }
-  requestAnimationFrame(_svTick);
+// ── Режим выступления: только песня и крупная панель внизу, под большим пальцем ──
+// Редактирование, меню и сворачивание недоступны; тап по тексту листает, щипок меняет размер.
+const performing = () => performanceMode && currentPage === 'song-view' && !_inlineEditActive;
+function setPerforming(on) {
+  performanceMode = on;
+  rerenderCurrentSong(); updateBackButton(); saveSession();
+  if (on && !LS.get('cb_perf_hint', false)) { LS.set('cb_perf_hint', true); showToast('Тап по тексту листает, щипок меняет размер', 5000); }
 }
-requestAnimationFrame(_svTick);
+function renderPerfNav(song) {
+  const el = $('perf-nav-buttons');
+  const active = performanceMode && !_inlineEditActive;
+  if (document.body.classList.toggle('performing', active) !== el.classList.contains('show')) updateHeaderHeight();
+  if (!active) { el.classList.remove('show'); el.innerHTML = ''; return; }
+  const key = keyAt(song, transposeOffset);
+  const i = setlistContext ? setlistContext.index : 0, n = setlistContext ? setlistContext.songs.length : 0;
+  el.innerHTML = `<button class="perf-nav-btn" id="perf-exit" aria-label="Выйти из режима выступления"><svg class="ico"><use href="#i-x"/></svg></button>
+    <div class="perf-key"><button class="perf-nav-btn" id="perf-down" aria-label="Понизить на полтона">−</button><b>${escapeHtml(key)}</b><button class="perf-nav-btn" id="perf-up" aria-label="Повысить на полтона">+</button></div>
+    ${n ? `<div class="perf-songs"><button class="perf-nav-btn ${i > 0 ? '' : 'disabled'}" id="perf-prev" aria-label="Предыдущая песня"><svg class="ico"><use href="#i-left"/></svg></button>
+    <span class="perf-nav-pos" id="perf-pos">${i + 1}/${n}</span>
+    <button class="perf-nav-btn ${i < n - 1 ? '' : 'disabled'}" id="perf-next" aria-label="Следующая песня"><svg class="ico"><use href="#i-right"/></svg></button></div>`
+    : '<div class="perf-songs"><button class="perf-nav-btn perf-font" id="perf-smaller" aria-label="Мельче текст">A−</button><button class="perf-nav-btn perf-font" id="perf-larger" aria-label="Крупнее текст">A+</button></div>'}`;
+  el.classList.add('show');
+}
+$('perf-nav-buttons').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.id === 'perf-exit') setPerforming(false);
+  else if (b.id === 'perf-down') transposeBy(-1);
+  else if (b.id === 'perf-up') transposeBy(1);
+  else if (b.classList.contains('perf-font')) changeFontSize(b.id === 'perf-larger' ? 1 : -1);
+  else navigateSetlistSong(b.id === 'perf-prev' ? -1 : 1);
+});
+
+// ── Экран не гаснет, пока открыта песня (там, где это умеет система) ──
+let _wakeLock = null;
+async function keepAwake() {
+  const want = currentPage === 'song-view' && !document.hidden;
+  if (!navigator.wakeLock) return;
+  try {
+    if (want && !_wakeLock) { _wakeLock = await navigator.wakeLock.request('screen'); _wakeLock.addEventListener('release', () => { _wakeLock = null; }); if (currentPage !== 'song-view') keepAwake(); }
+    else if (!want && _wakeLock) { const l = _wakeLock; _wakeLock = null; await l.release(); }
+  } catch { _wakeLock = null; }
+}
+document.addEventListener('visibilitychange', keepAwake);
+
+// ── Тональность: всё в одном листе, нужную выбираем сразу, а не шагами по полтона ──
+function openKeySheet(song) { renderKeySheet(song); openOverlay('overlay-key'); }
+function renderKeySheet(song) {
+  const nt = getSongNotation(song.id), base = getSongKey(song), minor = /m$/.test(base);
+  const orig = NOTES.indexOf(normalizeNote(base.replace(/m$/, '')));
+  const cur = (((orig + transposeOffset) % 12) + 12) % 12;
+  const name = i => { const k = NOTES[i] + (minor ? 'm' : ''); return i === orig && !nt ? base : transposeChord(k, 0, nt || autoNotation(k)); };
+  const src = keySource(song);
+  $('key-body').innerHTML = `<div class="key-grid">${NOTES.map((_, i) => { const d = ((i - orig) % 12 + 12) % 12; return `<button data-shift="${d > 6 ? d - 12 : d}" class="${i === cur ? 'cur' : ''}" aria-pressed="${i === cur}">${escapeHtml(name(i))}${i === orig ? '<small>ориг.</small>' : ''}</button>`; }).join('')}</div>
+    <div class="format-hint key-note">Оригинал: ${escapeHtml(transposeKey(base, 0, nt))}${src ? ' · ' + escapeHtml(src) : ''}. Меняется только показ на вашем устройстве, сама песня остаётся как есть.</div>
+    ${transposeOffset ? `<button class="ctrl-btn wide" data-key-act="reset">Вернуть оригинал (${escapeHtml(transposeKey(base, 0, nt))})</button>` : ''}
+    <div class="key-row"><button class="ctrl-btn" data-key-act="sharp" aria-pressed="${nt === 'sharp'}">♯ Диезы</button><button class="ctrl-btn" data-key-act="flat" aria-pressed="${nt === 'flat'}">♭ Бемоли</button></div>
+    <div class="key-row"><button class="ctrl-btn" data-key-act="letters" aria-pressed="${!appSettings.degrees}">Буквы: G C D</button><button class="ctrl-btn" data-key-act="degrees" aria-pressed="${!!appSettings.degrees}">Ступени: 1 4 5</button></div>
+    <button class="ctrl-btn wide" data-key-act="singer">Подобрать под солиста</button>
+    <button class="ctrl-btn wide" data-key-act="sync">Сверить с тональностью команды</button>`;
+}
+$('key-body').addEventListener('click', e => {
+  const song = songsCache.find(s => s.id === currentSongId); if (!song) return;
+  const k = e.target.closest('[data-shift]');
+  if (k) { setTransposeOffset(+k.dataset.shift); closeOverlay('overlay-key'); return; }
+  const b = e.target.closest('[data-key-act]'); if (!b) return;
+  const act = b.dataset.keyAct;
+  if (act === 'reset') { setTransposeOffset(0); closeOverlay('overlay-key'); return; }
+  if (act === 'singer') { closeOverlay('overlay-key'); openSingerPicker(song); return; }
+  if (act === 'sync') { closeOverlay('overlay-key'); showToast('Сверяем с командой…'); syncSingleSong(song, setlistContext ? setlistContext.slId : null); return; }
+  if (act === 'sharp' || act === 'flat') {
+    // повторный тап по выбранному — вернуться к общей настройке
+    if (notationMap[song.id] === act) delete notationMap[song.id]; else notationMap[song.id] = act;
+    saveNotationMap(); invalidateSongCache(song.id); rerenderCurrentSong();
+  } else setDegreesMode(act === 'degrees');
+  renderKeySheet(song);
+});
+
+// Автоскрытие панели при прокрутке вниз (как в читалках)
+let _svLastScrollY = 0, _svHeaderHidden = false, _svRaf = 0;
+function _svUpdate() {
+  _svRaf = 0;
+  if (currentPage !== 'song-view' || _inlineEditActive) return;
+  const header = $('song-header');
+  const y = window.scrollY || 0;
+  const delta = y - _svLastScrollY;
+  if (y < 40) { if (_svHeaderHidden) { header.classList.remove('sv-hidden'); _svHeaderHidden = false; } }
+  else if (delta > 4 && !_svHeaderHidden) { header.classList.add('sv-hidden'); _svHeaderHidden = true; }
+  else if (delta < -4 && _svHeaderHidden) { header.classList.remove('sv-hidden'); _svHeaderHidden = false; }
+  _svLastScrollY = y;
+}
+// Раньше проверка крутилась каждый кадр всё время работы приложения (и садила батарею)
+window.addEventListener('scroll', () => { if (!_svRaf) _svRaf = requestAnimationFrame(_svUpdate); }, { passive: true });
 
 function navigateSetlistSong(dir, anim) {
   if (!setlistContext) return;
   if (_inlineEditActive) { showToast('Сначала сохраните или отмените редактирование'); return; }
-  const ni = setlistContext.index + dir;
-  if (ni < 0 || ni >= setlistContext.songs.length) return;
-  const next = songsCache.find(s => s.id === setlistContext.songs[ni]);
-  if (!next) return;
+  // песню могли удалить, пока сет-лист открыт, — пропускаем её
+  let ni = setlistContext.index + dir, next = null;
+  while (ni >= 0 && ni < setlistContext.songs.length && !(next = songsCache.find(s => s.id === setlistContext.songs[ni]))) ni += dir;
+  if (!next) { $('song-content-inner').classList.remove('swipe-left', 'swipe-right'); return; }
   currentSongId = next.id;
+  _tempOpen.clear(); markOpened(next.id);
   transposeOffset = transposeMap[next.id] || 0;
   setlistContext = { ...setlistContext, index: ni };
   renderSongView(next, anim || (dir > 0 ? 'left' : 'right'));
+  saveSession();
 }
 
+// Перейти к части. Свёрнутая раскрывается до ухода из песни, сохранённый выбор не меняется
+function goToBlock(songId, target) {
+  if (!target) return;
+  const btn = target.querySelector('.block-collapse-btn');
+  if (target.classList.contains('block-collapsed') && btn) {
+    _tempOpen.add(btn.dataset.ck); invalidateSongCache(songId);
+    target.classList.remove('block-collapsed'); btn.setAttribute('aria-expanded', 'true');
+  }
+  scheduleFit();
+  const strip = $('song-header').offsetHeight || 0;
+  const top = target.getBoundingClientRect().top + window.scrollY - ($('main-header').offsetHeight + 8);
+  window.scrollTo({ top: top < window.scrollY ? top - strip : top, behavior: 'smooth' }); // вверх — панель появится и не должна закрыть часть
+}
 let _contentClickController = null;
 function initSongContentClicks(song) {
   if (_contentClickController) _contentClickController.abort();
   _contentClickController = new AbortController();
   $('song-content-inner').addEventListener('click', e => {
-    const btn = e.target.closest('.block-collapse-btn');
-    if (btn && !_inlineEditActive) {
-      e.stopPropagation();
-      toggleCollapsed(song.id, btn.dataset.ck);
+    if (_inlineEditActive) return;
+    const next = e.target.closest('[data-next-song]');
+    if (next) { navigateSetlistSong(1); return; }
+    // вся шапка части — кнопка: попасть пальцем в маленькую стрелку на сцене трудно
+    const headRow = !performing() && e.target.closest('.block-header-row, .chords-only-header');
+    const block = headRow && headRow.closest('.song-card-block, .chords-only-block');
+    if (block && block.querySelector('.block-collapse-btn')) {
+      setBlockCollapsed(song.id, block, !block.classList.contains('block-collapsed'));
       invalidateSongCache(song.id);
-      const block = btn.closest('.song-card-block, .chords-only-block');
-      if (block) block.classList.toggle('block-collapsed');
       scheduleFit();
       return;
     }
@@ -1458,14 +1758,11 @@ function initSongContentClicks(song) {
     const chip = e.target.closest('[data-goto-item]');
     if (chip) {
       if (getChartView(song.id) === 'short') setChartView('full', false); // переход к части — подробно, выбор песни не меняем
-      const target = $('co-item-' + chip.dataset.gotoItem);
-      if (target) {
-        target.classList.remove('block-collapsed');
-        scheduleFit();
-        const top = target.getBoundingClientRect().top + window.scrollY - ($('main-header').offsetHeight + 8);
-        window.scrollTo({ top, behavior: 'smooth' });
-      }
+      goToBlock(song.id, $('co-item-' + chip.dataset.gotoItem));
+      return;
     }
+    // выступление: тап по тексту листает (верх экрана — назад, остальное — вперёд)
+    if (performing()) window.scrollBy({ top: (e.clientY < window.innerHeight * 0.3 ? -0.75 : 0.75) * window.innerHeight, behavior: 'smooth' });
   }, { signal: _contentClickController.signal });
 }
 
@@ -1475,11 +1772,20 @@ function initSongSwipe() {
   const { signal } = _swipeController;
   const el = $('song-content-area');
   let sx = 0, sy = 0, tracking = false;
+  let pinch = null; // два пальца — размер текста
+  const dist = t => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+  el.addEventListener('touchmove', e => {
+    if (!pinch || e.touches.length !== 2) return;
+    const idx = pinch.idx + Math.round(Math.log(dist(e.touches) / pinch.d) / Math.log(1.16));
+    if (idx !== fontSizeIdx) changeFontSize(idx - fontSizeIdx);
+  }, { passive: true, signal });
   el.addEventListener('touchstart', e => {
+    if (e.touches.length === 2 && !_inlineEditActive) pinch = { d: dist(e.touches) || 1, idx: fontSizeIdx };
     if (_inlineEditActive || e.touches.length > 1) { tracking = false; return; }
     sx = e.touches[0].clientX; sy = e.touches[0].clientY; tracking = true;
   }, { passive: true, signal });
   el.addEventListener('touchend', e => {
+    if (pinch) { if (pinch.idx !== fontSizeIdx) showToast('Размер текста: ' + FONT_PCTS[fontSizeIdx] + '%'); pinch = null; }
     if (!tracking || _inlineEditActive) return;
     tracking = false;
     const dx = e.changedTouches[0].clientX - sx, dy = e.changedTouches[0].clientY - sy;
@@ -1489,8 +1795,8 @@ function initSongSwipe() {
       const hasPrev = setlistContext.index > 0, hasNext = setlistContext.index < setlistContext.songs.length - 1;
       if (dx < 0 && hasNext) { inner.classList.add('swipe-left'); setTimeout(() => navigateSetlistSong(1, 'left'), 200); }
       else if (dx > 0 && hasPrev) { inner.classList.add('swipe-right'); setTimeout(() => navigateSetlistSong(-1, 'right'), 200); }
-      else if (dx > 0) goBack();
-    } else if (dx > 0) goBack();
+      else if (dx > 0 && !performing()) goBack();
+    } else if (dx > 0 && !performing()) goBack(); // на выступлении случайный свайп не закрывает песню
   }, { passive: true, signal });
 }
 
@@ -1504,19 +1810,21 @@ function goBack() {
     _ieTeardown();
   }
   closeMenu();
+  if (performing()) { setPerforming(false); return; }
   if (currentPage === 'song-view') {
-    if (setlistContext) { setlistContext = null; showPage('setlist-view'); const sl = getSlById(currentSetlistId); if (sl) renderSetlistView(sl); }
+    if (setlistContext) { setlistContext = null; const sl = getSlById(currentSetlistId); showPage(sl ? 'setlist-view' : 'setlists'); if (sl) renderSetlistView(sl); }
     else showPage('songs');
   } else if (currentPage === 'setlist-view') showPage('setlists');
 }
 
 // Свайп «назад» на экране сет-листа и между вкладками
 (function () {
-  let sx = 0, sy = 0, active = false;
-  document.addEventListener('touchstart', e => { sx = e.touches[0].clientX; sy = e.touches[0].clientY; active = true; }, { passive: true });
+  let sx = 0, sy = 0, active = false, startPage = '';
+  document.addEventListener('touchstart', e => { startPage = currentPage; sx = e.touches[0].clientX; sy = e.touches[0].clientY; active = true; }, { passive: true });
   document.addEventListener('touchend', e => {
     if (!active) return; active = false;
-    if (document.querySelector('.overlay.open') || e.target.closest('.drag-handle, .song-view-controls-wrap, .import-tabs')) return;
+    if (currentPage !== startPage) return; // жест уже обработан экраном песни — второй раз «назад» не идём
+    if (document.querySelector('.overlay.open') || e.target.closest('.drag-handle, .sort-chips, .part-strip, .bottom-nav')) return;
     const dx = e.changedTouches[0].clientX - sx, dy = e.changedTouches[0].clientY - sy;
     if (Math.abs(dx) < 70 || Math.abs(dy) > Math.abs(dx) * 0.7) return;
     if (currentPage === 'setlist-view' && dx > 0) goBack();
@@ -1530,7 +1838,81 @@ function goBack() {
 // ═══════════════════════════════════════════
 let _userPickedKey = false;
 let _initialChordsOnlyText = '';
-function openAddSong() {
+let _formSnap = '';
+function formState() { return JSON.stringify([['inp-title', 'inp-artist', 'inp-lyrics', 'inp-bpm', 'inp-chords-only'].map(id => $(id).value), _userPickedKey ? $('inp-key').value : '', selectedTags]); }
+// Telegram переспросит, если закрыть приложение с несохранёнными правками
+function guardClosing(on) { const f = tg && tg[on ? 'enableClosingConfirmation' : 'disableClosingConfirmation']; if (typeof f === 'function') { try { f.call(tg); } catch {} } }
+function resetTapTempo() { _bpmTaps = []; $('bpm-tap-btn').textContent = 'Tap'; }
+// ── Черновик формы: переживает случайное закрытие, звонок и перезапуск приложения ──
+const DRAFT_FIELDS = ['inp-title', 'inp-artist', 'inp-key', 'inp-lyrics', 'inp-bpm', 'inp-chords-only'];
+let _draftBase = 0;
+function saveDraft() {
+  if (!isEditingDrawerOpen) return;
+  if (formState() === _formSnap) { clearDraft(); return; }
+  LS.set(teamKey('cb_draft'), { id: $('edit-song-id').value, base: _draftBase, f: DRAFT_FIELDS.map(id => $(id).value), tags: selectedTags, picked: _userPickedKey });
+}
+function clearDraft() { try { localStorage.removeItem(teamKey('cb_draft')); } catch {} }
+function applyDraft(id, base) {
+  _draftBase = base;
+  const d = LS.get(teamKey('cb_draft'), null);
+  const ok = !!d && d.id === id && d.base === base && Array.isArray(d.f);
+  $('draft-note').style.display = ok ? '' : 'none';
+  if (!ok) return false;
+  DRAFT_FIELDS.forEach((f, i) => { $(f).value = d.f[i]; });
+  selectedTags = d.tags || []; _userPickedKey = !!d.picked;
+  document.querySelectorAll('#tag-chips .chip').forEach(c => c.classList.toggle('selected', selectedTags.includes(c.dataset.tag)));
+  $('draft-note-text').textContent = id ? 'Вернули несохранённые правки' : 'Вернули черновик';
+  $('draft-reset').textContent = id ? 'Сбросить' : 'Начать заново';
+  return true;
+}
+$('draft-reset').addEventListener('click', () => {
+  const id = $('edit-song-id').value;
+  clearDraft(); closeOverlay('overlay-add-song');
+  if (id) openEditSong(id); else openAddSong();
+});
+const saveDraftSoon = debounce(saveDraft, 300);
+$('overlay-add-song').addEventListener('input', saveDraftSoon);
+$('overlay-add-song').addEventListener('change', saveDraftSoon);
+
+// ── Быстрые вставки в текст: части песни и аккорды тональности ──
+const PART_LABELS = ['Куплет', 'Припев', 'Предприпев', 'Бридж', 'Проигрыш', 'Вступление', 'Концовка'];
+function nextPartLabel(name, labels) { // куплеты нумеруются, остальные части повторяются с тем же названием
+  if (name !== 'Куплет') return name;
+  const nums = labels.filter(l => /^куплет/i.test(l)).map(l => parseInt(l.replace(/\D+/g, ''), 10) || 1);
+  return 'Куплет ' + (nums.length ? Math.max(...nums) + 1 : 1);
+}
+function insertAtCursor(ta, text) {
+  ta.setRangeText(text, ta.selectionStart, ta.selectionEnd, 'end');
+  ta.dispatchEvent(new Event('input', { bubbles: true }));
+}
+function chordTools(box, ta, key) {
+  box.innerHTML = CE.diatonicChords(key, getSongNotation('') || autoNotation(key)).map(c => `<button type="button" class="tool-chip tool-chord" data-ins="[${escapeHtml(c)}]">${escapeHtml(c)}</button>`).join('');
+  box.dataset.for = ta.id;
+}
+function refreshChordTools() { chordTools($('form-chords'), $('inp-lyrics'), $('inp-key').value || 'C'); }
+$('form-parts').innerHTML = PART_LABELS.map(l => `<button type="button" class="tool-chip" data-part="${l}">+ ${l}</button>`).join('');
+$('form-parts').addEventListener('click', e => {
+  const b = e.target.closest('[data-part]'); if (!b) return;
+  const ta = $('inp-lyrics'), v = ta.value;
+  const label = nextPartLabel(b.dataset.part, parseSong(v, 0).map(x => x.label || ''));
+  let at = v.indexOf('\n', ta.selectionEnd); if (at < 0 || document.activeElement !== ta) at = v.length; // после текущей строки, без фокуса — в конец
+  const before = v.slice(0, at).replace(/\s+$/, ''), after = v.slice(at).replace(/^\s+/, '');
+  const head = (before ? before + '\n\n' : '') + '[' + label + ']\n';
+  ta.value = head + (after ? '\n\n' + after : '');
+  ta.focus(); ta.setSelectionRange(head.length, head.length);
+  ta.dispatchEvent(new Event('input', { bubbles: true }));
+});
+document.addEventListener('click', e => { const b = e.target.closest('[data-ins]'); if (!b) return; const ta = $(b.parentElement.dataset.for); insertAtCursor(ta, b.dataset.ins); ta.focus(); });
+// кнопки вставки не забирают фокус: клавиатура не прячется, курсор остаётся на месте
+document.addEventListener('pointerdown', e => { if (e.target.closest('.tool-row')) e.preventDefault(); });
+document.addEventListener('mousedown', e => { if (e.target.closest('.tool-row')) e.preventDefault(); });
+
+// Название не заполнили — берём первую строку слов
+function titleFromLyrics(lyrics) {
+  const line = parseSong(lyrics, 0).flatMap(b => b.lines).map(lineLyric).find(l => /\p{L}{2}/u.test(l)) || '';
+  return line.length <= 45 ? line.replace(/[,.;:–—-]+$/, '') : line.slice(0, 45).replace(/\s+\S*$/, '') + '…';
+}
+function openAddSong(title) {
   selectedTags = [];
   $('inp-title').value = ''; $('inp-artist').value = ''; $('inp-key').value = 'C';
   $('inp-lyrics').value = ''; $('inp-bpm').value = ''; $('inp-chords-only').value = '';
@@ -1540,7 +1922,11 @@ function openAddSong() {
   $('add-song-title').textContent = 'Добавить песню';
   document.querySelectorAll('#tag-chips .chip').forEach(c => c.classList.remove('selected'));
   _userPickedKey = false; _initialChordsOnlyText = '';
-  isEditingDrawerOpen = true;
+  $('form-import-btn').style.display = '';
+  resetTapTempo(); _formSnap = formState();
+  if (!applyDraft('', 0) && title) $('inp-title').value = title;
+  refreshChordTools();
+  isEditingDrawerOpen = true; guardClosing(true);
   openOverlay('overlay-add-song');
 }
 function openEditSong(id) {
@@ -1561,15 +1947,16 @@ function openEditSong(id) {
   $('add-song-title').textContent = 'Редактировать';
   document.querySelectorAll('#tag-chips .chip').forEach(c => c.classList.toggle('selected', selectedTags.includes(c.dataset.tag)));
   _userPickedKey = true;
-  isEditingDrawerOpen = true;
+  $('form-import-btn').style.display = 'none';
+  resetTapTempo(); _formSnap = formState();
+  applyDraft(id, song.updatedAt || 0);
+  refreshChordTools();
+  isEditingDrawerOpen = true; guardClosing(true);
   openOverlay('overlay-add-song');
 }
 
-// Собирает объект песни из формы (без побочных эффектов — удобно тестировать)
 // Аккорды поменяли в тексте песни — ручные квадраты этих блоков получают те же правки
-function syncLayoutWithLyrics(layout, oldBlocks, newBlocks) {
-  if (!layout) return layout;
-  const oldKeys = CE.blockKeys(oldBlocks);
+function syncLayoutWithLyrics(layout, oldBlocks, newBlocks, oldKeys) {
   const out = {};
   Object.keys(layout).forEach(bi => {
     const e = layout[bi];
@@ -1583,10 +1970,35 @@ function syncLayoutWithLyrics(layout, oldBlocks, newBlocks) {
   });
   return out;
 }
+// Метки, которые в тексте просто переименовали («Куплет» → «Куплет 1»): блоков столько же,
+// старой метки больше нет, на её месте новая. → { старый ключ: новый ключ }
+function blockRenames(oldBlocks, newBlocks) {
+  const map = {};
+  if (oldBlocks.length !== newBlocks.length) return map;
+  const ok = CE.blockKeys(oldBlocks), nk = CE.blockKeys(newBlocks);
+  ok.forEach((k, i) => { if (k !== nk[i] && !nk.includes(k) && !ok.includes(nk[i])) map[k] = nk[i]; });
+  return map;
+}
+// Свой порядок песни не знает о только что добавленной части — ставим её туда же, где она в тексте
+function withNewParts(arr, blocks, known) {
+  if (!arr) return arr;
+  const keys = CE.blockKeys(blocks), out = arr.slice();
+  keys.forEach((k, i) => {
+    if (known.includes(k)) return;
+    let at = 0;
+    if (i > 0) out.forEach((x, n) => { if (x.ref === keys[i - 1]) at = n + 1; });
+    if (i > 0 && !at) at = out.length;
+    out.splice(at, 0, { ref: k, repeat: 1 });
+  });
+  return out;
+}
+// Без сети правка уже на телефоне — говорим об этом прямо
+const savedMsg = m => navigator.onLine ? m : m + ' на телефоне — отправим, когда появится сеть';
 function buildSongFromForm(prev) {
   const title = $('inp-title').value.trim();
   const lyrics = $('inp-lyrics').value.replace(/\r/g, '');
   let key = $('inp-key').value;
+  if (prev && prev.key && key === keyForSelect(prev.key)) key = prev.key; // в списке только диезы: «Bb» не должен стать «A#»
   if (!_userPickedKey) { const dk = detectKeyFromLyrics(lyrics); if (dk) key = dk; }
   const bpmRaw = parseInt($('inp-bpm').value, 10);
   const song = {
@@ -1598,11 +2010,16 @@ function buildSongFromForm(prev) {
   };
   const warnings = [];
   const newBlocks = parseSong(lyrics, 0);
+  const oldBlocks = prev ? parseSong(prev.lyrics, 0) : [];
+  const renames = prev ? blockRenames(oldBlocks, newBlocks) : {};
   let layout = null;
   if (prev && prev.chordsOnlyLayout) {
     // FIX (баг «чужой блок»): раскладка переносится по стабильному ключу блока
-    layout = CE.remapLayout(prev.chordsOnlyLayout, parseSong(prev.lyrics, 0), newBlocks);
-    layout = syncLayoutWithLyrics(layout, parseSong(prev.lyrics, 0), newBlocks);
+    const resolved = CE.resolveLayout(prev.chordsOnlyLayout, oldBlocks), oldKeys = CE.blockKeys(oldBlocks), newKeys = CE.blockKeys(newBlocks);
+    const old = {}; // раскладка с аккордами нового текста, ещё под старыми ключами
+    Object.values(resolved).forEach(e => { const ni = newKeys.indexOf(renames[e.key] || e.key); if (ni >= 0 && !old[ni]) old[ni] = e; });
+    layout = syncLayoutWithLyrics(old, oldBlocks, newBlocks, oldKeys);
+    Object.keys(layout).forEach(ni => { layout[ni] = { ...layout[ni], key: newKeys[ni] }; });
   }
   const coRaw = $('inp-chords-only').value.trim();
   if (coRaw && coRaw !== _initialChordsOnlyText.trim()) {
@@ -1618,30 +2035,34 @@ function buildSongFromForm(prev) {
   const compact = layout ? CE.compactLayout(layout) : null;
   if (compact) song.chordsOnlyLayout = compact; else delete song.chordsOnlyLayout;
   // Порядок песни: ссылки на исчезнувшие после правки части отбрасываются
-  const arrangement = prev && prev.arrangement ? CE.remapArrangement(prev.arrangement, newBlocks) : null;
+  const arrangement = prev && prev.arrangement ? withNewParts(CE.remapArrangement(prev.arrangement, newBlocks, renames), newBlocks, CE.blockKeys(oldBlocks).map(k => renames[k] || k)) : null;
   if (arrangement) song.arrangement = arrangement; else delete song.arrangement;
   delete song._aiChordsBackup;
   return { song, warnings };
 }
 
 $('save-song-btn').addEventListener('click', async () => {
-  if (!$('inp-title').value.trim()) { showToast('Введите название песни'); return; }
+  let auto = false;
+  if (!$('inp-title').value.trim()) {
+    $('inp-title').value = titleFromLyrics($('inp-lyrics').value); auto = true;
+    if (!$('inp-title').value) { showToast('Введите название песни'); $('inp-title').focus(); return; }
+  }
   const id = $('edit-song-id').value;
   const prev = id ? songsCache.find(s => s.id === id) : null;
   const { song, warnings } = buildSongFromForm(prev);
   replaceSongInCache(song);
-  closeOverlay('overlay-add-song');
+  closeOverlay('overlay-add-song'); clearDraft();
   if (warnings.length) showToast(warnings.join(' · '));
-  else showToast(prev ? 'Песня обновлена' : 'Песня добавлена');
+  else if (prev) showToast(savedMsg('Песня обновлена'));
+  else showToastAction(auto ? `Добавлена «${song.title}»` : savedMsg('Песня добавлена'), 'Открыть', () => openSong(song.id));
   if (prev) {
     currentSongId = song.id;
     transposeOffset = transposeMap[song.id] || 0; // FIX: раньше сбрасывалось в 0, расходясь с сохранённым
-    if (currentPage === 'song-view') renderSongView(song);
+    if (currentPage === 'song-view') renderSongView(song, null, true);
   } else if (currentPage === 'songs') renderSongs($('search-input').value);
   await saveSingleSong(song);
 });
 
-let _lastDelSong = null;
 $('delete-song-btn').addEventListener('click', () => {
   const id = $('edit-song-id').value;
   const song = songsCache.find(s => s.id === id);
@@ -1649,16 +2070,15 @@ $('delete-song-btn').addEventListener('click', () => {
   showConfirm({
     title: 'Удалить песню?', msg: `«${song.title}» будет удалена. Действие можно отменить.`,
     onOk: async () => {
-      _lastDelSong = song;
       songsCache = songsCache.filter(s => s.id !== id);
       invalidateSongCache(id);
-      closeOverlay('overlay-add-song');
-      showPage('songs');
+      closeOverlay('overlay-add-song'); clearDraft();
+      setlistContext = null; showPage('songs');
       showToastUndo('Песня удалена', async () => {
-        if (!_lastDelSong) return;
-        songsCache = [_lastDelSong, ...songsCache];
+        if (songsCache.some(s => s.id === id)) return;
+        songsCache = [song, ...songsCache];
         renderSongs($('search-input').value);
-        await saveSingleSong(_lastDelSong); _lastDelSong = null;
+        await saveSingleSong(song);
       });
       await saveSongs();
     }
@@ -1670,12 +2090,13 @@ $('tag-chips').addEventListener('click', e => {
   const t = chip.dataset.tag;
   if (selectedTags.includes(t)) selectedTags = selectedTags.filter(x => x !== t); else selectedTags.push(t);
   chip.classList.toggle('selected', selectedTags.includes(t));
+  saveDraftSoon();
 });
-$('inp-key').addEventListener('change', () => { _userPickedKey = true; });
+$('inp-key').addEventListener('change', () => { _userPickedKey = true; refreshChordTools(); });
 $('inp-lyrics').addEventListener('input', debounce(() => {
   if (_userPickedKey) return;
   const dk = detectKeyFromLyrics($('inp-lyrics').value);
-  if (dk && $('inp-key').querySelector(`option[value="${dk}"]`)) $('inp-key').value = dk;
+  if (dk && $('inp-key').querySelector(`option[value="${dk}"]`) && $('inp-key').value !== dk) { $('inp-key').value = dk; refreshChordTools(); }
 }, 400));
 
 let _bpmTaps = [];
@@ -1695,15 +2116,33 @@ $('bpm-tap-btn').addEventListener('click', () => {
 //  SET LISTS
 // ═══════════════════════════════════════════
 function getSlById(id) { return setlistsCache.find(s => s.id === id); }
+// Песни сет-листа, которые есть в библиотеке (удалённые в нём остаются на случай восстановления, но не показываются)
+function setlistSongIds(sl, known = new Set(songsCache.map(s => s.id))) { return (sl.songs || []).filter(id => known.has(id)); }
+const songsWord = n => `${n} ${plural(n, 'песня', 'песни', 'песен')}`;
+const _MON = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'], _DOW = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб'];
+function fmtDate(iso) { // 2026-12-27 → «вс, 27 дек»
+  const m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(iso || ''); if (!m) return String(iso || '');
+  const d = new Date(+m[1], +m[2] - 1, +m[3]), days = Math.round((d - new Date(localDate() + 'T00:00:00')) / 864e5);
+  return (days === 0 ? 'сегодня, ' : days === 1 ? 'завтра, ' : _DOW[d.getDay()] + ', ') + d.getDate() + ' ' + _MON[d.getMonth()] + (d.getFullYear() !== new Date().getFullYear() ? ' ' + d.getFullYear() : '');
+}
+// Ближайшее служение — первым, дальше будущие по порядку, затем прошедшие от свежих к старым
+function sortedSetlists() {
+  const today = localDate(), next = [], past = [];
+  setlistsCache.forEach(s => (s.date && s.date < today ? past : next).push(s));
+  next.sort((a, b) => String(a.date || '9').localeCompare(String(b.date || '9')) || (b.createdAt || 0) - (a.createdAt || 0));
+  past.sort((a, b) => String(b.date).localeCompare(String(a.date)) || (b.createdAt || 0) - (a.createdAt || 0));
+  return { next, past };
+}
 function renderSetlists() {
   if (_noTeam) { $('setlists-container').innerHTML = noTeamHtml(); return; }
   const c = $('setlists-container');
-  if (!setlistsCache.length) { c.innerHTML = '<div class="empty" style="padding-top:48px"><div class="empty-icon">📋</div><p>Создайте первый сет-лист!</p></div>'; return; }
-  const sorted = setlistsCache.slice().sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || (b.createdAt || 0) - (a.createdAt || 0));
-  c.innerHTML = sorted.map(sl => `
+  if (!setlistsCache.length) { c.innerHTML = _booting ? '<div class="empty"><div class="empty-icon">⏳</div><p>Загружаем…</p></div>' : '<div class="empty"><div class="empty-icon">📋</div><p>Сет-лист — песни служения или концерта по порядку</p><div class="empty-actions"><button class="ctrl-btn" data-new-setlist>Создать сет-лист</button></div></div>'; return; }
+  const { next, past } = sortedSetlists();
+  const known = new Set(songsCache.map(s => s.id));
+  c.innerHTML = [...next, ...past].map(sl => `${sl === past[0] ? '<div class="section-header">Прошедшие</div>' : ''}
     <div class="setlist-card" data-id="${escapeHtml(sl.id)}" style="display:flex;align-items:center;gap:10px">
       <div style="flex:1;min-width:0" class="sl-card-body"><div class="setlist-title">${escapeHtml(sl.name)}</div>
-      <div class="setlist-meta">${sl.date ? escapeHtml(sl.date) + ' · ' : ''}${(sl.songs || []).length} ${plural((sl.songs || []).length, 'песня', 'песни', 'песен')}</div></div>
+      <div class="setlist-meta">${sl.date ? escapeHtml(fmtDate(sl.date)) + ' · ' : ''}${songsWord(setlistSongIds(sl, known).length)}</div></div>
       <button class="icon-btn sl-menu-btn" aria-label="Меню сет-листа"><svg class="ico"><use href="#i-more"/></svg></button></div>`).join('');
   c.querySelectorAll('.setlist-card').forEach(card => {
     card.querySelector('.sl-card-body').addEventListener('click', () => openSetlist(card.dataset.id));
@@ -1723,13 +2162,12 @@ function renderSetlistView(sl) {
   $('header-actions').innerHTML = `<button class="icon-btn" id="edit-setlist-btn" aria-label="Изменить сет-лист"><svg class="ico"><use href="#i-edit"/></svg></button>`;
   $('setlist-view-content').innerHTML = `
     <div class="sl-toolbar">
-      <button class="ctrl-btn primary" id="add-songs-btn"><svg class="ico"><use href="#i-plus"/></svg>Добавить</button>
-      <button class="ctrl-btn" id="sl-view-mode-btn">${GLOBAL_VIEW_LABELS[globalViewMode]}</button>
-      <button class="icon-btn perf-mode-btn ${performanceMode ? 'active' : ''}" id="perf-mode-toggle" aria-label="Режим выступления" title="Режим выступления"><svg class="ico"><use href="#i-mic"/></svg></button>
-      <button class="icon-btn" id="sync-keys-btn" aria-label="Синхронизировать тональности" title="Синхронизировать тональности"><svg class="ico"><use href="#i-sync"/></svg></button>
+      ${slSongs.length ? '<button class="ctrl-btn primary" id="sl-play-btn"><svg class="ico"><use href="#i-play"/></svg>Играть</button>' : ''}
+      <button class="ctrl-btn${slSongs.length ? '' : ' primary'}" id="add-songs-btn"><svg class="ico"><use href="#i-plus"/></svg>Добавить</button>
+      <button class="icon-btn" id="sl-more-btn" aria-label="Ещё"><svg class="ico"><use href="#i-more"/></svg></button>
     </div>
     <div style="padding:5px 0 12px" id="setlist-songs-list">
-      ${!slSongs.length ? '<div class="empty" style="padding:32px 0"><div class="empty-icon">🎵</div><p>Нажмите «＋ Добавить»</p></div>'
+      ${!slSongs.length ? '<div class="empty" style="padding:32px 0"><div class="empty-icon">🎵</div><p>Добавьте песни — порядок меняется перетаскиванием</p></div>'
       : slSongs.map((s, i) => {
         const off = transposeMap[s.id] || 0;
         return `<div class="setlist-song-item" data-song-id="${escapeHtml(s.id)}" data-sl-idx="${i}">
@@ -1740,10 +2178,17 @@ function renderSetlistView(sl) {
       }).join('')}
     </div>`;
   $('add-songs-btn').addEventListener('click', () => openSongPicker(live.id));
-  $('sl-view-mode-btn').addEventListener('click', e => { cycleGlobalViewMode(); e.currentTarget.textContent = GLOBAL_VIEW_LABELS[globalViewMode]; });
-  $('perf-mode-toggle').addEventListener('click', () => { performanceMode = !performanceMode; showToast(performanceMode ? 'Режим выступления включён' : 'Режим выступления выключен'); renderSetlistView(live); });
+  if (slSongs.length) $('sl-play-btn').addEventListener('click', () => { // первая песня сразу в режиме выступления
+    performanceMode = true;
+    openSong(slSongs[0].id, { songs: slSongs.map(s => s.id), index: 0, slId: live.id });
+    setPerforming(true);
+  });
+  $('sl-more-btn').addEventListener('click', e => { e.stopPropagation(); openMenu(e.currentTarget, [
+    { label: 'Тональности команды', onClick: () => openSyncDrawer(live.id) },
+    { sep: true },
+    ...GLOBAL_VIEW_MODES.map(m => ({ label: (m === globalViewMode ? '✓ ' : '') + 'Показывать: ' + GLOBAL_VIEW_TITLES[m].toLowerCase(), onClick: () => { setGlobalViewMode(m); showToast(GLOBAL_VIEW_TITLES[m]); } })),
+  ]); });
   $('edit-setlist-btn').addEventListener('click', () => openEditSetlistOverlay(live));
-  $('sync-keys-btn').addEventListener('click', () => openSyncDrawer(live.id));
   document.querySelectorAll('#setlist-songs-list .setlist-song-item').forEach(item => {
     item.querySelector('.remove-from-setlist').addEventListener('click', async e => {
       e.stopPropagation();
@@ -1751,13 +2196,13 @@ function renderSetlistView(sl) {
       const removedId = item.dataset.songId, pos = (cur.songs || []).indexOf(removedId);
       cur.songs = (cur.songs || []).filter(id => id !== removedId);
       renderSetlistView(cur);
-      showToastUndo('Песня убрана', async () => { const c2 = getSlById(live.id); if (!c2) return; c2.songs.splice(Math.max(0, pos), 0, removedId); renderSetlistView(c2); await saveSetlists(); });
+      showToastUndo('Песня убрана', async () => { const c2 = getSlById(live.id); if (!c2) return; if (!c2.songs.includes(removedId)) c2.songs.splice(Math.max(0, pos), 0, removedId); if (currentPage === 'setlist-view' && currentSetlistId === live.id) renderSetlistView(c2); else if (currentPage === 'setlists') renderSetlists(); await saveSetlists(); });
       await saveSetlists();
     });
     item.addEventListener('click', e => {
       if (e.target.closest('.remove-from-setlist, .drag-handle')) return;
       const cur = getSlById(live.id);
-      const ids = (cur.songs || []).filter(sid => songsCache.some(s => s.id === sid));
+      const ids = setlistSongIds(cur);
       openSong(item.dataset.songId, { songs: ids, index: ids.indexOf(item.dataset.songId), slId: live.id });
     });
   });
@@ -1823,25 +2268,36 @@ async function saveReorder(slId, list) {
 $('save-setlist-btn').addEventListener('click', async () => {
   const name = $('inp-setlist-name').value.trim();
   if (!name) { showToast('Введите название'); return; }
-  setlistsCache.unshift({ id: uid(), name, date: $('inp-setlist-date').value, songs: [], createdAt: Date.now() });
-  closeOverlay('overlay-add-setlist'); showToast('Сет-лист создан'); renderSetlists();
+  const sl = { id: uid(), name, date: $('inp-setlist-date').value, songs: _newSlSong ? [_newSlSong] : [], createdAt: Date.now() };
+  setlistsCache.unshift(sl);
+  closeOverlay('overlay-add-setlist');
+  if (_newSlSong) showToast(`Песня добавлена в «${name}»`);
+  else { openSetlist(sl.id); openSongPicker(sl.id); } // создали — сразу выбираем песни
   await saveSetlists();
 });
+let _newSlSong = null; // песня, ради которой создаётся сет-лист
+function openNewSetlist(songId) {
+  _newSlSong = songId || null;
+  $('inp-setlist-name').value = '';
+  $('inp-setlist-date').value = localDate();
+  openOverlay('overlay-add-setlist');
+}
+document.addEventListener('click', e => { if (e.target.closest('[data-new-setlist]')) { const id = e.target.closest('[data-new-setlist]').dataset.newSetlist; closeOverlay('overlay-pick-setlist'); openNewSetlist(id); } });
 function openPickSetlist(songId) {
   const list = $('pick-setlist-list');
-  if (!setlistsCache.length) list.innerHTML = '<p style="color:var(--muted);font-size:14px;text-align:center;padding:20px">Сначала создайте сет-лист</p>';
-  else {
-    list.innerHTML = setlistsCache.map(sl => {
+  {
+    const { next, past } = sortedSetlists();
+    list.innerHTML = `<button class="ctrl-btn wide" data-new-setlist="${escapeHtml(songId)}"><svg class="ico"><use href="#i-plus"/></svg>Новый сет-лист</button>` + [...next, ...past].map(sl => {
       const already = (sl.songs || []).includes(songId);
       return `<div class="setlist-card" data-id="${escapeHtml(sl.id)}" style="${already ? 'opacity:.5;pointer-events:none' : ''}">
-        <div class="setlist-title">${escapeHtml(sl.name)} ${already ? '✓' : ''}</div>
-        <div class="setlist-meta">${escapeHtml(sl.date || '')} · ${(sl.songs || []).length} песен</div></div>`;
+        <div style="flex:1;min-width:0"><div class="setlist-title">${escapeHtml(sl.name)}${already ? ' ✓' : ''}</div>
+        <div class="setlist-meta">${already ? 'уже здесь · ' : ''}${sl.date ? escapeHtml(fmtDate(sl.date)) + ' · ' : ''}${songsWord(setlistSongIds(sl).length)}</div></div></div>`;
     }).join('');
     list.querySelectorAll('.setlist-card').forEach(card => card.addEventListener('click', async () => {
       const sl = getSlById(card.dataset.id); if (!sl) return;
       sl.songs = sl.songs || [];
       if (!sl.songs.includes(songId)) sl.songs.push(songId);
-      closeOverlay('overlay-pick-setlist'); showToast('Добавлено в сет-лист!');
+      closeOverlay('overlay-pick-setlist'); showToast(`Добавлено в «${sl.name}»`);
       await saveSetlists();
     }));
   }
@@ -1854,12 +2310,11 @@ function showSetlistMenu(slId, btn) {
     { label: 'Удалить', danger: true, onClick: () => showConfirm({ title: 'Удалить сет-лист?', msg: (getSlById(slId) || {}).name || '', onOk: () => deleteSetlist(slId) }) },
   ]);
 }
-let _lastDelSl = null;
 async function deleteSetlist(slId) {
-  _lastDelSl = getSlById(slId) || null;
+  const removed = getSlById(slId); if (!removed) return;
   setlistsCache = setlistsCache.filter(s => s.id !== slId);
   renderSetlists();
-  showToastUndo('Сет-лист удалён', async () => { if (_lastDelSl) { setlistsCache = [_lastDelSl, ...setlistsCache]; renderSetlists(); _lastDelSl = null; await saveSetlists(); } });
+  showToastUndo('Сет-лист удалён', async () => { if (getSlById(slId)) return; setlistsCache = [removed, ...setlistsCache]; renderSetlists(); await saveSetlists(); });
   await saveSetlists();
 }
 function openEditSetlistOverlay(sl) {
@@ -1889,18 +2344,29 @@ $('delete-sl-btn').addEventListener('click', () => {
 // ═══════════════════════════════════════════
 //  OVERLAYS (делегирование — работает и для оверлеев ниже по разметке)
 // ═══════════════════════════════════════════
-function openOverlay(id) { $(id).classList.add('open'); document.body.style.overflow = 'hidden'; closeMenu(); }
+function openOverlay(id) { $(id).classList.add('open'); document.body.style.overflow = 'hidden'; closeMenu(); updateBackButton(); }
 function closeOverlay(id) {
   const el = $(id); if (!el) return;
   el.classList.remove('open');
-  if (id === 'overlay-add-song') isEditingDrawerOpen = false;
+  if (id === 'overlay-add-song') { isEditingDrawerOpen = false; guardClosing(false); }
   if (id === 'overlay-tuner') stopTuner();
   if (!document.querySelector('.overlay.open')) document.body.style.overflow = '';
+  updateBackButton();
+}
+// Закрытие человеком (✕, тап мимо, Escape): набранную песню не выбрасываем молча
+function dismissOverlay(id) {
+  if (id === 'overlay-ie-text' && _ieTextDirty()) { showConfirm({ title: 'Не применять изменения?', msg: 'Текст части останется прежним.', okLabel: 'Не применять', cancelLabel: 'Продолжить', onOk: () => closeOverlay(id) }); return; }
+  if (id === 'overlay-add-song' && formState() !== _formSnap) {
+    if (!$('edit-song-id').value) { saveDraft(); closeOverlay(id); showToast('Черновик сохранён — вернётся по кнопке «+»'); return; }
+    showConfirm({ title: 'Закрыть без сохранения?', msg: 'Введённые данные песни будут потеряны.', okLabel: 'Закрыть', cancelLabel: 'Продолжить', onOk: () => { clearDraft(); closeOverlay(id); } });
+    return;
+  }
+  closeOverlay(id);
 }
 document.addEventListener('click', e => {
   const closeBtn = e.target.closest('[data-close]');
-  if (closeBtn) { closeOverlay(closeBtn.dataset.close); return; }
-  if (e.target.classList && e.target.classList.contains('overlay')) closeOverlay(e.target.id);
+  if (closeBtn) { dismissOverlay(closeBtn.dataset.close); return; }
+  if (e.target.classList && e.target.classList.contains('overlay')) dismissOverlay(e.target.id);
 });
 
 // ═══════════════════════════════════════════
@@ -1913,9 +2379,10 @@ function showToast(msg, ms) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.remove('show'), ms || Math.min(5000, 1800 + String(msg).length * 30));
 }
-function showToastUndo(msg, cb) {
+function showToastUndo(msg, cb) { showToastAction(msg, 'Отменить', cb); }
+function showToastAction(msg, label, cb) {
   const t = $('toast');
-  t.innerHTML = escapeHtml(msg) + '<button class="toast-undo-btn">Отменить</button>';
+  t.innerHTML = escapeHtml(msg) + `<button class="toast-undo-btn">${escapeHtml(label)}</button>`;
   t.style.pointerEvents = 'auto'; t.classList.add('show');
   clearTimeout(toastTimer);
   t.querySelector('.toast-undo-btn').onclick = () => { t.classList.remove('show'); t.style.pointerEvents = ''; clearTimeout(toastTimer); cb(); };
@@ -1970,9 +2437,8 @@ function renderSyncBody(remote, slId, songs) {
   for (const s of songs) {
     const local = transposeMap[s.id] || 0;
     const rv = remoteKeys && remoteKeys[s.id] !== undefined && remoteKeys[s.id] !== null ? Number(remoteKeys[s.id]) : null;
-    const base = getSongKey(s), nt = getSongNotation(s.id);
-    const lk = transposeKey(base, local, nt);
-    const rk = rv !== null ? transposeKey(base, rv, nt) : null;
+    const lk = keyAt(s, local);
+    const rk = rv !== null ? keyAt(s, rv) : null;
     let dot = 'only-local', st = 'только локально';
     if (rv !== null && rv === local) { dot = 'ok'; st = 'совпадает'; nOk++; } else if (rv !== null) { dot = 'diff'; st = 'различается'; nDiff++; }
     html += `<div class="sync-song-row"><div class="sync-status-dot ${dot}" title="${st}"></div>
@@ -2009,14 +2475,20 @@ function renderSyncBody(remote, slId, songs) {
 async function syncSingleSong(song, slId) {
   if (slId) { const res = await keysGet(slId); if (res.error) { showToast(navigator.onLine ? '⚠️ Ошибка связи' : '📴 Нет подключения'); return; } openSyncDrawer(slId, res); return; }
   const docId = 'song_' + song.id;
+  // окно живёт 12 секунд: за это время могли открыть другую песню, поэтому сдвиг берём по id
+  const shift = () => transposeMap[song.id] || 0;
+  const send = async () => { const r = await keysPut(docId, { [song.id]: shift() }); showToast(r.ok ? '📤 Тональность отправлена' : '⚠️ ' + r.error); };
   const res = await keysGet(docId);
   if (res.error) { showToast(navigator.onLine ? '⚠️ Ошибка связи' : '📴 Нет подключения'); return; }
-  if (res.notFound) { const r = await keysPut(docId, { [song.id]: transposeOffset }); showToast(r.ok ? '📤 Тональность отправлена' : '⚠️ ' + r.error); return; }
+  if (res.notFound) { await send(); return; }
   const remoteVal = Number((res.data.keys || {})[song.id] ?? 0);
-  const nt = getSongNotation(song.id), base = getSongKey(song);
-  showSyncDialog(song.title, remoteVal === transposeOffset ? 'Совпадает с сервером' : `Здесь: ${transposeKey(base, transposeOffset, nt)} · Сервер: ${transposeKey(base, remoteVal, nt)}`,
-    remoteVal === transposeOffset ? null : () => { if (_inlineEditActive) return; saveTranspose(song.id, remoteVal); transposeOffset = remoteVal; renderSongView(song); showToast('✅ Получено'); },
-    async () => { const r = await keysPut(docId, { [song.id]: transposeOffset }); showToast(r.ok ? '📤 Отправлено' : '⚠️ ' + r.error); });
+  showSyncDialog(song.title, remoteVal === shift() ? 'Совпадает с сервером' : `Здесь: ${keyAt(song, shift())} · Сервер: ${keyAt(song, remoteVal)}`,
+    remoteVal === shift() ? null : () => {
+      if (_inlineEditActive) return;
+      saveTranspose(song.id, remoteVal);
+      if (isSongOpen(song.id)) { transposeOffset = remoteVal; rerenderCurrentSong(); }
+      showToast('✅ Получено');
+    }, send);
 }
 function showSyncDialog(title, subtitle, onGet, onSend) {
   const old = $('sd-old'); if (old) old.remove();
@@ -2037,47 +2509,32 @@ function showSyncDialog(title, subtitle, onGet, onSend) {
 //  SONG MENU
 // ═══════════════════════════════════════════
 function showSongOverflowMenu(song, btn) {
-  const nt = getSongNotation(song.id);
   const hasBackup = Object.prototype.hasOwnProperty.call(song, '_aiChordsBackup');
   const hasManual = !!(song.chordsOnlyLayout && Object.keys(song.chordsOnlyLayout).length);
   openMenu(btn, [
-    { label: 'Порядок песни', onClick: () => openArrangementEditor(song) },
-    { label: 'Шрифт крупнее (' + FONT_PCTS[fontSizeIdx] + '%)', keepOpen: true, onClick: item => { changeFontSize(1); item.textContent = 'Шрифт крупнее (' + FONT_PCTS[fontSizeIdx] + '%)'; } },
-    { label: 'Шрифт мельче', keepOpen: true, onClick: () => { changeFontSize(-1); const it = _activeMenu && _activeMenu.el.firstChild && _activeMenu.el.children[1]; if (it) it.textContent = 'Шрифт крупнее (' + FONT_PCTS[fontSizeIdx] + '%)'; } },
+    { stepper: 'Размер текста', value: () => FONT_PCTS[fontSizeIdx] + '%', onStep: changeFontSize },
     { label: 'Добавить в сет-лист', onClick: () => openPickSetlist(song.id) },
+    { label: 'Название, текст, BPM, теги', onClick: () => { if (_inlineEditActive) { showToast('Сначала сохраните или отмените редактирование'); return; } openEditSong(song.id); } },
+    { label: 'Порядок частей', onClick: () => { if (_inlineEditActive) { showToast('Сначала сохраните или отмените редактирование'); return; } openArrangementEditor(song); } },
+    !_inlineEditActive && { label: allFolded() ? 'Развернуть все части' : 'Свернуть все части', onClick: foldAll },
     (_teams.length + (_legacyOpen ? 1 : 0)) > 1 && { label: 'Копировать в другую команду', onClick: () => {
       const targets = _teams.filter(t => t.id !== currentTeam);
       if (_legacyOpen && currentTeam) targets.unshift({ id: null, name: LEGACY_NAME });
       openMenu(btn, targets.map(t => ({ label: t.name, onClick: () => copySongToTeam(song, t) })));
     } },
-    { label: 'Подобрать под солиста', onClick: () => openSingerPicker(song) },
-    { label: appSettings.degrees ? 'Показывать аккорды буквами' : 'Показывать ступени (1 4 5)', onClick: () => {
-      if (_inlineEditActive) { showToast('Сначала сохраните редактирование'); return; }
-      setDegreesMode(!appSettings.degrees);
-    } },
-    { label: nt === 'flat' ? 'Показывать диезы ♯' : 'Показывать бемоли ♭', onClick: () => {
-      if (_inlineEditActive) { showToast('Сначала сохраните редактирование'); return; }
-      notationMap[song.id] = nt === 'flat' ? 'sharp' : 'flat'; saveNotationMap();
-      invalidateSongCache(song.id); renderSongView(song);
-      showToast(notationMap[song.id] === 'flat' ? 'Бемоли для этой песни' : 'Диезы для этой песни');
-    } },
+    { sep: true },
     { label: 'Улучшить квадраты с AI', keepOpen: true, onClick: async item => {
       if (_inlineEditActive) { closeMenu(); showToast('Сначала сохраните редактирование'); return; }
       item.textContent = 'Анализируем…'; item.classList.add('disabled');
-      try { const fresh = await improveChordsWithAI(song); closeMenu(); renderSongView(fresh); showToast('✨ Квадраты улучшены — откатить можно в меню'); }
+      try { const fresh = await improveChordsWithAI(song); closeMenu(); if (isSongOpen(fresh.id)) renderSongView(fresh); showToast('✨ Квадраты улучшены — откатить можно в меню'); }
       catch (err) { closeMenu(); console.error(err); showToast('Не удалось: ' + (err && err.message || 'ошибка')); }
     } },
-    hasBackup && { label: 'Откатить улучшение AI', onClick: async () => { try { const fresh = await revertAiChords(song); renderSongView(fresh); showToast('↩️ Откачено'); } catch (e) { showToast(e.message); } } },
+    hasBackup && { label: 'Откатить улучшение AI', onClick: async () => { try { const fresh = await revertAiChords(liveSong(song)); if (isSongOpen(fresh.id)) renderSongView(fresh); showToast('↩️ Откачено'); } catch (e) { showToast(e.message); } } },
     hasManual && { label: 'Сбросить свои квадраты', onClick: () => showConfirm({ title: 'Сбросить ручные квадраты?', msg: 'Все блоки вернутся к автоматическому анализу.', okLabel: 'Сбросить', onOk: async () => {
-      const fresh = { ...song, updatedAt: Date.now() }; delete fresh.chordsOnlyLayout; delete fresh._aiChordsBackup;
+      const fresh = { ...liveSong(song), updatedAt: Date.now() }; delete fresh.chordsOnlyLayout; delete fresh._aiChordsBackup;
       replaceSongInCache(fresh); renderSongView(fresh); await saveSingleSong(fresh);
     } }) },
-    { label: 'Изменить текст и данные', onClick: () => openEditSong(song.id) },
     { label: 'Распечатать или PDF', onClick: () => printSong(song) },
-    { label: 'Синхронизировать тональность', keepOpen: true, onClick: item => {
-      item.textContent = 'Синхронизация…'; item.classList.add('disabled');
-      syncSingleSong(song, setlistContext ? setlistContext.slId : null).finally(closeMenu);
-    } },
   ]);
 }
 
@@ -2126,6 +2583,11 @@ async function improveChordsWithAI(song) {
   if (!res.ok) throw new Error('HTTP ' + res.status);
   const data = await res.json().catch(() => null);
   if (!data || !Array.isArray(data.blocks)) throw new Error('неожиданный ответ сервера');
+  // пока ждали ответ, песню могли поправить: раскладку кладём на свежую версию
+  const live = liveSong(song);
+  if (_inlineEditActive && _inlineEditSong && _inlineEditSong.id === song.id) throw new Error('песня открыта в редакторе');
+  if (live.lyrics !== song.lyrics) throw new Error('текст песни изменился, попробуйте ещё раз');
+  song = live;
   const { layout, changed } = aiResultToLayout(data.blocks, song);
   if (!changed) throw new Error('AI не вернул ни одной группировки');
   const fresh = { ...song, chordsOnlyLayout: { ...(song.chordsOnlyLayout ? CE.resolveLayout(song.chordsOnlyLayout, parseSong(song.lyrics, 0)) : {}), ...layout },
@@ -2180,9 +2642,10 @@ function buildChordsOnlyLayoutFromImport(s, lyrics) {
   return { layout: CE.compactLayout(r.layout) || undefined, unmatched: r.unmatched };
 }
 // Приводит запись из JSON (бэкап ChordBook или ответ AI) к песне.
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/; // такие id принимает сервер
 function songFromImport(s) {
   const lyrics = convertToLyrics(s);
-  const isBackup = typeof s.id === 'string' && typeof s.lyrics === 'string';
+  const isBackup = typeof s.id === 'string' && ID_RE.test(s.id) && typeof s.lyrics === 'string';
   const rawKey = String(s.key || s.tonality || s.tone || '').replace(/[Тт]ональность:?/g, '').trim();
   const song = {
     id: isBackup && !songsCache.some(x => x.id === s.id) ? s.id : uid(),
@@ -2220,12 +2683,23 @@ function parseImportData(data) {
   return { songs, setlists: setlists.filter(sl => sl && sl.id && sl.name), idMap, unmatchedAll };
 }
 // FIX: импорт бэкапа раньше терял сет-листы, BPM, ручные квадраты и id (ссылки сет-листов рвались)
+// Та же ли это песня: совпало название и исполнитель. Если у одной из двух исполнитель
+// не указан, сравниваем только название — иначе повторный импорт плодил бы копии.
+function songMatcher(list) {
+  const byTitle = new Map(), key = t => normText(t) || String(t || '').trim().toLowerCase();
+  list.forEach(s => { const k = key(s.title); if (!byTitle.has(k)) byTitle.set(k, []); byTitle.get(k).push(s); });
+  return s => {
+    const same = byTitle.get(key(s.title)) || [], a = normText(s.artist);
+    return same.find(x => normText(x.artist) === a) || same.find(x => !a || !normText(x.artist)) || null;
+  };
+}
 async function applyImport(pi) {
   let added = 0, skipped = 0;
   const titleToId = {};
   const fresh = [];
+  const match = songMatcher(songsCache);
   for (const s of pi.songs) {
-    const exists = songsCache.find(x => (x.title || '').toLowerCase() === s.title.toLowerCase());
+    const exists = match(s);
     if (exists) { skipped++; titleToId[s.id] = exists.id; continue; }
     fresh.push(s); added++;
   }
@@ -2233,8 +2707,8 @@ async function applyImport(pi) {
   let slAdded = 0;
   for (const sl of pi.setlists) {
     if (getSlById(sl.id)) continue;
-    const songs = (sl.songs || []).map(id => { const mapped = pi.idMap[id] || id; return titleToId[mapped] || mapped; }).filter(id => songsCache.some(s => s.id === id));
-    setlistsCache.push({ id: sl.id, name: String(sl.name), date: sl.date || '', songs, createdAt: sl.createdAt || Date.now() });
+    const songs = (Array.isArray(sl.songs) ? sl.songs : []).map(id => { const mapped = pi.idMap[id] || id; return titleToId[mapped] || mapped; }).filter(id => songsCache.some(s => s.id === id));
+    setlistsCache.push({ id: ID_RE.test(String(sl.id)) ? String(sl.id) : uid(), name: String(sl.name), date: String(sl.date || ''), songs, createdAt: Number(sl.createdAt) || Date.now() });
     slAdded++;
   }
   await saveSongs();
@@ -2242,6 +2716,7 @@ async function applyImport(pi) {
   return { added, skipped, slAdded };
 }
 function processJsonFile(file) {
+  $('json-preview').style.display = 'none'; $('file-input').value = ''; // тот же файл можно выбрать ещё раз
   const reader = new FileReader();
   reader.onload = e => {
     try {
@@ -2259,12 +2734,15 @@ function processJsonFile(file) {
 }
 $('confirm-json-import').addEventListener('click', async () => {
   if (!pendingImport.songs.length) return;
-  const r = await applyImport(pendingImport);
+  const pi = pendingImport;
+  pendingImport = { songs: [], setlists: [], idMap: {} }; // второй тап ничего не добавит
+  const btn = $('confirm-json-import'); btn.disabled = true; btn.textContent = 'Импортируем…';
+  let r;
+  try { r = await applyImport(pi); } finally { btn.disabled = false; btn.textContent = 'Импортировать'; }
   closeOverlay('overlay-import');
   renderSongs($('search-input').value);
   showToast(`Добавлено: ${r.added}${r.skipped ? ', пропущено дублей: ' + r.skipped : ''}${r.slAdded ? ', сет-листов: ' + r.slAdded : ''}`);
-  pendingImport = { songs: [], setlists: [], idMap: {} };
-  $('json-preview').style.display = 'none'; $('file-input').value = '';
+  $('json-preview').style.display = 'none';
 });
 function parseLooseJson(raw) {
   const clean = String(raw).replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '').trim();
@@ -2282,7 +2760,8 @@ $('parse-ai-btn').addEventListener('click', async () => {
   if (!raw) { showToast('Вставьте ответ AI'); return; }
   const data = parseLooseJson(raw);
   if (!data) { showToast('Не удалось разобрать JSON'); return; }
-  const pi = parseImportData(data);
+  let pi;
+  try { pi = parseImportData(data); } catch (e) { console.warn('import', e); showToast('Неожиданный формат ответа AI'); return; }
   if (!pi.songs.length) { showToast('Не найдено ни одной песни с title'); return; }
   const r = await applyImport(pi);
   closeOverlay('overlay-import');
@@ -2349,7 +2828,7 @@ $('parse-bot-btn').addEventListener('click', async () => {
   if (!raw) { showToast('Вставьте текст из бота'); return; }
   const s = parseBotFormat(raw);
   if (s.title === 'Без названия') { showToast('Не удалось распознать название'); return; }
-  if (songsCache.some(x => (x.title || '').toLowerCase() === s.title.toLowerCase())) { showToast('«' + s.title + '» уже есть'); return; }
+  if (songMatcher(songsCache)(s)) { showToast('«' + s.title + '» уже есть'); return; }
   const song = { id: uid(), ...s, tags: [], updatedAt: Date.now() };
   songsCache = [song, ...songsCache];
   closeOverlay('overlay-import'); renderSongs($('search-input').value);
@@ -2362,7 +2841,6 @@ document.querySelectorAll('.import-tab').forEach(tab => tab.addEventListener('cl
   document.querySelectorAll('.import-panel').forEach(p => p.classList.toggle('active', p.id === 'itab-' + tab.dataset.tab));
   if (tab.dataset.tab === 'export') updateStorageInfo();
 }));
-$('open-manual-add-btn').addEventListener('click', () => { closeOverlay('overlay-import'); openAddSong(); });
 $('copy-prompt-btn').addEventListener('click', () => {
   const done = () => showToast('Промт скопирован!');
   if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(AI_PROMPT).then(done).catch(fallbackCopy);
@@ -2381,10 +2859,10 @@ dropZone.addEventListener('dragleave', () => dropZone.classList.remove('drag-ove
 dropZone.addEventListener('drop', e => { e.preventDefault(); dropZone.classList.remove('drag-over'); if (e.dataTransfer.files[0]) processJsonFile(e.dataTransfer.files[0]); });
 fileInput.addEventListener('change', () => { if (fileInput.files[0]) processJsonFile(fileInput.files[0]); });
 $('export-json-btn').addEventListener('click', () => {
-  const data = JSON.stringify({ app: 'ChordBook', version: 2, songs: songsCache.map(({ title_lower, ...s }) => s), setlists: setlistsCache, exportedAt: new Date().toISOString() }, null, 2);
+  const data = JSON.stringify({ app: 'ChordBook', version: 2, songs: songsCache.map(stripLocal), setlists: setlistsCache.map(stripLocal), exportedAt: new Date().toISOString() }, null, 2);
   const blob = new Blob([data], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
-  const a = document.createElement('a'); a.href = url; a.download = 'chordbook-backup-' + new Date().toISOString().slice(0, 10) + '.json';
+  const a = document.createElement('a'); a.href = url; a.download = 'chordbook-backup-' + localDate() + '.json';
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   showToast('Файл сохранён');
@@ -2392,9 +2870,7 @@ $('export-json-btn').addEventListener('click', () => {
 async function updateStorageInfo() {
   let bytes = JSON.stringify(songsCache).length * 2;
   try { if (navigator.storage && navigator.storage.estimate) bytes = (await navigator.storage.estimate()).usage || bytes; } catch {}
-  const docKb = Math.round(JSON.stringify(songsCache).length / 1024);
-  $('storage-info').innerHTML = `📦 <strong>${songsCache.length} песен</strong>, ${(bytes / 1024).toFixed(1)} КБ · ${setlistsCache.length} сет-листов<br>
-    <span style="font-size:11px">Облачный документ: ${docKb} КБ из ~1000 КБ лимита Firestore${docKb > 800 ? ' — <b style="color:var(--yellow)">скоро лимит!</b>' : ''}</span>`;
+  $('storage-info').innerHTML = `📦 <strong>${songsWord(songsCache.length)}</strong>, ${(bytes / 1024).toFixed(1)} КБ · ${setlistsCache.length} ${plural(setlistsCache.length, 'сет-лист', 'сет-листа', 'сет-листов')}`;
 }
 
 // ═══════════════════════════════════════════
@@ -2403,12 +2879,13 @@ async function updateStorageInfo() {
 const FONT_PCTS = [80, 90, 100, 120, 135, 150, 165, 180, 200];
 const BASE_FONT = 13.5;
 const FONT_KEY = 'cb_fontsize';
-let fontSizeIdx = Math.max(0, Math.min(FONT_PCTS.length - 1, LS.get(FONT_KEY, 2) | 0));
+let fontSizeIdx = Math.max(0, Math.min(FONT_PCTS.length - 1, LS.get(FONT_KEY, 3) | 0));
 function applyFontSize() {
   document.documentElement.style.setProperty('--song-font', +(BASE_FONT * FONT_PCTS[fontSizeIdx] / 100).toFixed(1) + 'px');
   const sl = $('settings-font-label'); if (sl) sl.textContent = FONT_PCTS[fontSizeIdx] + '%';
   if (typeof scheduleFit === 'function') scheduleFit();
 }
+// 100% = 13,5px мельче обычного текста; если размер не выбирали, начинаем со 120% (16px): читается с пюпитра
 function changeFontSize(dir) { fontSizeIdx = Math.max(0, Math.min(FONT_PCTS.length - 1, fontSizeIdx + dir)); LS.set(FONT_KEY, fontSizeIdx); applyFontSize(); }
 const DENSITY_KEY = 'cb_density';
 let densityMode = LS.get(DENSITY_KEY, 'normal');
@@ -2452,7 +2929,7 @@ $('picker-confirm').addEventListener('click', async () => {
 function renderPickerList(filter) {
   const cur = getSlById(pickerSlId);
   const existing = new Set(cur ? cur.songs || [] : []);
-  const list = searchSongs(filter).slice(0, 300);
+  const list = searchSongs(filter, true).slice(0, 300);
   const c = $('picker-song-list');
   if (!list.length) { c.innerHTML = '<div class="empty"><div class="empty-icon">🔍</div><p>Ничего не найдено</p></div>'; return; }
   // FIX: artist/key раньше вставлялись без экранирования (XSS через импорт)
@@ -2488,7 +2965,7 @@ function markActive(sel, attr, val) {
 const SETTING_NAMES = {
   theme: { stage: 'Сцена', day: 'День', bw: 'Контраст' },
   mode: { both: 'слова и аккорды', words: 'только слова', chords: 'только аккорды' },
-  notation: { asis: 'как введено', sharp: 'диезы ♯', flat: 'бемоли ♭' },
+  notation: { asis: 'автоматически', sharp: 'диезы ♯', flat: 'бемоли ♭' },
   density: { normal: 'обычная', compact: 'компактная' },
 };
 function updateSettingsUI() {
@@ -2517,7 +2994,7 @@ function setDegreesMode(on) {
   appSettings.degrees = !!on; saveSettings();
   _renderCache.clear();
   if (typeof updateSettingsUI === 'function' && $('overlay-settings').classList.contains('open')) updateSettingsUI();
-  if (currentPage === 'song-view' && currentSongId && !_inlineEditActive) { const so = songsCache.find(x => x.id === currentSongId); if (so) renderSongView(so); }
+  if (currentPage === 'song-view' && currentSongId && !_inlineEditActive) rerenderCurrentSong();
   showToast(on ? 'Ступени: 1 = тоника песни' : 'Аккорды буквами');
 }
 document.querySelectorAll('.settings-degrees-btn').forEach(b => b.addEventListener('click', () => { setDegreesMode(b.dataset.degrees === 'numbers'); updateSettingsUI(); }));
@@ -2542,25 +3019,40 @@ document.querySelectorAll('.sort-chip').forEach(chip => {
 $('back-btn').addEventListener('click', goBack);
 $('fab-btn').addEventListener('click', () => {
   if (currentPage === 'setlists') {
-    $('inp-setlist-name').value = '';
-    $('inp-setlist-date').value = new Date().toISOString().slice(0, 10);
-    openOverlay('overlay-add-setlist');
+    if (_noTeam) { showToast('Сначала вступите в команду'); return; }
+    openNewSetlist();
     return;
   }
-  document.querySelectorAll('.import-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === 'manual'));
-  document.querySelectorAll('.import-panel').forEach(p => p.classList.toggle('active', p.id === 'itab-manual'));
-  openOverlay('overlay-import');
+  if (_noTeam) { showToast('Сначала вступите в команду'); return; }
+  openAddSong(); // сразу форма: раньше до неё было три тапа
 });
+function openImport(tab) {
+  document.querySelectorAll('.import-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
+  document.querySelectorAll('.import-panel').forEach(p => p.classList.toggle('active', p.id === 'itab-' + tab));
+  if (tab === 'export') updateStorageInfo();
+  openOverlay('overlay-import');
+}
+$('form-import-btn').addEventListener('click', () => { dismissOverlay('overlay-add-song'); openImport('bot'); });
+$('settings-import-btn').addEventListener('click', () => { closeOverlay('overlay-settings'); openImport('export'); });
+$('search-clear').addEventListener('click', () => { $('search-input').value = ''; renderSongs(''); $('search-input').focus(); });
+$('search-input').addEventListener('keydown', e => { if (e.key === 'Enter') e.target.blur(); }); // убрать клавиатуру
+
 const debouncedSearch = debounce(v => renderSongs(v), 150);
 $('search-input').addEventListener('input', e => { window.scrollTo(0, 0); debouncedSearch(e.target.value); });
-document.querySelectorAll('.nav-btn[data-page]').forEach(btn => btn.addEventListener('click', () => showPage(btn.dataset.page)));
-let _resizeTimer = null;
+document.querySelectorAll('.nav-btn[data-page]').forEach(btn => btn.addEventListener('click', () => {
+  if (currentPage === btn.dataset.page) { window.scrollTo({ top: 0, behavior: 'smooth' }); return; } // повторный тап — к началу списка
+  showPage(btn.dataset.page);
+}));
+let _resizeTimer = null, _lastWidth = window.innerWidth;
 window.addEventListener('resize', () => {
   clearTimeout(_resizeTimer);
   _resizeTimer = setTimeout(() => {
     updateHeaderHeight();
     scheduleFit();
-    if (currentPage === 'song-view' && currentSongId && !_inlineEditActive) { const s = songsCache.find(x => x.id === currentSongId); if (s) renderSongView(s); }
+    // высота меняется постоянно (клавиатура, панели Telegram) — перерисовка нужна, только если изменилась ширина
+    if (window.innerWidth === _lastWidth) return;
+    _lastWidth = window.innerWidth;
+    if (currentPage === 'song-view' && currentSongId && !_inlineEditActive) rerenderCurrentSong();
   }, 200);
 });
 
@@ -2621,13 +3113,15 @@ document.addEventListener('keydown', e => {
   const tag = document.activeElement && document.activeElement.tagName;
   const typing = tag === 'INPUT' || tag === 'TEXTAREA';
   if (e.key === 'Escape') {
+    if (document.querySelector('.confirm-dialog-overlay')) return; // у окна подтверждения свой обработчик
     if (_activeMenu) { closeMenu(); return; }
     if ($('ce-popup').classList.contains('visible') || $('ie-chord-popup').classList.contains('visible') || $('ie-line-popup').classList.contains('visible')) { _ieHidePopups(); return; }
     const open = document.querySelector('.overlay.open');
-    if (open) { closeOverlay(open.id); return; }
+    if (open) { dismissOverlay(open.id); return; }
     return;
   }
   if (typing || document.querySelector('.overlay.open') || _inlineEditActive) return;
+  if (performing() && (e.key === ' ' || e.key === 'Enter')) { e.preventDefault(); window.scrollBy({ top: 0.75 * window.innerHeight, behavior: 'smooth' }); return; }
   if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && currentPage === 'song-view' && setlistContext) {
     navigateSetlistSong(e.key === 'ArrowLeft' ? -1 : 1); e.preventDefault();
   }
@@ -2665,12 +3159,23 @@ function autoCorrelate(buf, sampleRate) {
   let r1 = 0, r2 = SIZE - 1;
   for (let i = 0; i < SIZE / 2; i++) if (Math.abs(buf[i]) < 0.2) { r1 = i; break; }
   for (let i = 1; i < SIZE / 2; i++) if (Math.abs(buf[SIZE - i]) < 0.2) { r2 = SIZE - i; break; }
-  const s = buf.slice(r1, r2), len = Math.min(s.length, 4096);
+  const s = buf.slice(r1, r2);
+  // Сдвиги длиннее периода 30 Гц не нужны (ниже — не гитара и не бас): считать в разы меньше.
+  // Нормировка на энергию перекрытия (NSDF) убирает завышение: без неё идеально
+  // настроенная нижняя струна показывала до +8 центов.
+  const len = Math.min(s.length, Math.ceil(sampleRate / 30));
   const c = new Float32Array(len);
-  for (let i = 0; i < len; i++) for (let j = 0; j < len - i; j++) c[i] += s[j] * s[j + i];
+  for (let i = 0; i < len; i++) {
+    let r = 0, m = 0;
+    for (let j = 0, k = i; k < s.length; j++, k++) { r += s[j] * s[k]; m += s[j] * s[j] + s[k] * s[k]; }
+    c[i] = m ? 2 * r / m : 0;
+  }
   let d = 0; while (d < len - 1 && c[d] > c[d + 1]) d++;
   let maxVal = -1, maxPos = -1;
-  for (let i = d; i < len; i++) if (c[i] > maxVal) { maxVal = c[i]; maxPos = i; }
+  for (let i = d; i < len; i++) if (c[i] > maxVal) maxVal = c[i];
+  if (maxVal < 0.5) return -1; // шум, а не нота
+  // первый пик, близкий к максимуму, — основной тон (а не октавой ниже)
+  for (let i = Math.max(1, d); i < len - 1; i++) if (c[i] >= maxVal * 0.93 && c[i] >= c[i - 1] && c[i] >= c[i + 1]) { maxPos = i; break; }
   if (maxPos <= 0 || maxPos >= len - 1) return -1;
   let T0 = maxPos;
   const x1 = c[T0 - 1], x2 = c[T0], x3 = c[T0 + 1], a = (x1 + x3 - 2 * x2) / 2, b = (x3 - x1) / 2;
@@ -2694,8 +3199,13 @@ function drawTunerMeter(cents) {
     roundRectPath(ctx, nx - 2, 8, 4, H - 30, 2); ctx.fill();
   }
 }
-function tunerLoop() {
+const TUNER_FRAME_MS = 50; // 20 раз в секунду достаточно для глаза, а расчёт тяжёлый
+let _tunerLast = 0;
+function tunerLoop(now) {
   if (!tunerActive || !tunerAnalyser) return;
+  tunerAnimFrame = requestAnimationFrame(tunerLoop);
+  if (now && now - _tunerLast < TUNER_FRAME_MS) return;
+  _tunerLast = now || 0;
   tunerAnalyser.getFloatTimeDomainData(tunerBuf);
   const info = freqToNoteInfo(autoCorrelate(tunerBuf, tunerAudioCtx.sampleRate));
   if (info) {
@@ -2706,22 +3216,27 @@ function tunerLoop() {
     $('tuner-status').textContent = ok ? '✅ В строе!' : info.cents < 0 ? '↑ Подтяни' : '↓ Ослабь';
     drawTunerMeter(info.cents); renderTunerStrings(info.note);
   } else drawTunerMeter(null);
-  tunerAnimFrame = requestAnimationFrame(tunerLoop);
 }
+let _tunerToken = 0;
 async function startTuner() {
   if (tunerActive) return;
+  const token = ++_tunerToken;
   try {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('no media');
-    tunerStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    // пока спрашивали разрешение, тюнер закрыли — микрофон сразу отпускаем
+    if (token !== _tunerToken) { stream.getTracks().forEach(t => t.stop()); return; }
+    tunerStream = stream;
     tunerAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (tunerAudioCtx.state === 'suspended' && tunerAudioCtx.resume) tunerAudioCtx.resume().catch(() => {}); // iOS
     tunerAnalyser = tunerAudioCtx.createAnalyser(); tunerAnalyser.fftSize = 4096;
     tunerBuf = new Float32Array(tunerAnalyser.fftSize);
     tunerAudioCtx.createMediaStreamSource(tunerStream).connect(tunerAnalyser);
     tunerActive = true; tunerLoop();
-  } catch { $('tuner-status').textContent = '⚠️ Нет доступа к микрофону'; }
+  } catch { if (token === _tunerToken) { stopTuner(); $('tuner-status').textContent = '⚠️ Нет доступа к микрофону'; } }
 }
 function stopTuner() {
-  tunerActive = false;
+  tunerActive = false; _tunerToken++;
   if (tunerAnimFrame) cancelAnimationFrame(tunerAnimFrame);
   if (tunerStream) tunerStream.getTracks().forEach(t => t.stop());
   if (tunerAudioCtx) tunerAudioCtx.close().catch(() => {});
@@ -2736,7 +3251,10 @@ $('tuner-mode-btn').addEventListener('click', () => {
   tunerModeKey = keys[(keys.indexOf(tunerModeKey) + 1) % keys.length];
   $('tuner-mode-btn').textContent = GUITAR_TUNINGS[tunerModeKey].name; renderTunerStrings(null);
 });
-document.addEventListener('visibilitychange', () => { if (document.hidden && tunerActive) stopTuner(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { if (tunerActive) stopTuner(); }
+  else if ($('overlay-tuner').classList.contains('open')) startTuner(); // вернулись — продолжаем слушать
+});
 
 // ═══════════════════════════════════════════
 //  PRINT — печатает в текущем режиме (Слова / Аккорды / оба)
@@ -2744,6 +3262,7 @@ document.addEventListener('visibilitychange', () => { if (document.hidden && tun
 function printSong(song) {
   const mode = getSongEffectiveMode(song.id);
   const content = renderSongContent(song, transposeOffset);
+  const short = getChartView(song.id) === 'short';
   const css = `body{font-family:-apple-system,'Helvetica Neue',Arial,sans-serif;padding:24px;color:#111;background:#fff}
     h1{font-size:20px;margin:0 0 4px}.meta{font-size:13px;color:#666;margin-bottom:16px}
     .song-card-block,.chords-only-block{border-left:3px solid #aaa;padding:4px 10px;margin-bottom:8px;break-inside:avoid}
@@ -2751,18 +3270,24 @@ function printSong(song) {
     .chord-badge{font-family:'Courier New',monospace;font-size:14px;font-weight:900;color:#111;margin-right:6px}
     .lyric-line{font-family:'Courier New',monospace;font-size:12px;color:#444;white-space:pre-wrap}
     .cl-line{display:flex;flex-wrap:wrap;align-items:flex-end}.cl-w{display:inline-flex;align-items:flex-end}.cl-s{display:inline-flex;flex-direction:column}
-    .cl-c{font-family:'Courier New',monospace;font-size:13px;font-weight:900;color:#111;min-height:1.1em;padding-right:4px}.cl-t{font-size:13px;color:#333;white-space:pre}
+    .cl-c{font-family:'Courier New',monospace;font-size:13px;font-weight:900;color:#111;min-height:1.1em;padding-right:4px}.cl-t{font-size:13px;color:#333;white-space:pre}.cl-t:empty::before{content:'\\200b'}
     .cs-square{display:flex;gap:10px;align-items:center}.cs-rows{flex:1}.cs-rep{font-weight:900;font-family:monospace}
     .cs-row-rep,.repeat-badge,.block-repeat-badge{font-size:11px;color:#666;margin-left:4px}
-    .block-collapse-btn,.cs-form,.cs-manual-dot{display:none}
+    .block-collapse-btn,.cs-manual-dot{display:none}.cs-map{display:none}
+    ${mode === 'chords' && short ? '.cs-detail:not(.cs-detail-only)' : '.cs-chart'}{display:none}
+    .cs-pattern{display:flex;gap:10px;align-items:center}.cs-form-row{display:block;border:0;background:none;padding:2px 0;font-size:13px}.cs-seq-chip{margin-left:8px;font-weight:700}
     ${mode === 'chords' ? '.song-card-block,.song-two-col{display:none}' : '.chords-only-block{display:none}'}
     ${mode === 'words' ? '.chord-row,.cl-c{display:none}' : ''}
     .song-two-col{display:flex;gap:16px}.song-col{flex:1}`;
   const html = `<!DOCTYPE html><html lang="ru"><head><meta charset="UTF-8"><title>${escapeHtml(song.title)}</title><style>${css}</style></head><body>
-    <h1>${escapeHtml(song.title)}</h1><div class="meta">${song.artist ? escapeHtml(song.artist) + ' · ' : ''}${escapeHtml(transposeKey(getSongKey(song), transposeOffset, getSongNotation(song.id)))}${song.bpm ? ' · ' + song.bpm + ' BPM' : ''}</div>
-    ${content}<script>window.onload=function(){setTimeout(function(){window.print()},150)}<\/script></body></html>`;
+    <h1>${escapeHtml(song.title)}</h1><div class="meta">${song.artist ? escapeHtml(song.artist) + ' · ' : ''}${escapeHtml(keyAt(song, transposeOffset))}${song.bpm ? ' · ' + song.bpm + ' BPM' : ''}</div>
+    ${content}</body></html>`;
   const w = window.open('', '_blank');
-  if (w && w.document) { w.document.write(html); w.document.close(); return; }
+  if (w && w.document) {
+    w.document.write(html); w.document.close();
+    setTimeout(() => { try { w.focus(); w.print(); } catch {} }, 200); // встроенный скрипт в новом окне запретила бы CSP
+    return;
+  }
   // В Telegram WebView всплывающие окна блокируются — печатаем текущую страницу (есть @media print)
   try { window.print(); } catch { showToast('Печать недоступна в этом приложении'); }
 }
@@ -2772,21 +3297,23 @@ function printSong(song) {
 // ═══════════════════════════════════════════
 async function checkPendingSongFromBot() {
   try {
-    if (!tg || !tg.initData) return;
+    if (!tg || !tg.initData || _noTeam) return; // без команды песню некуда положить — подождёт
     // Worker сам определяет пользователя по подписи Telegram — чужую песню получить нельзя
     const r = await api('GET', '/api/pending');
     if (!r.ok) return;
     const data = r.data;
-    if (!data || !data.title) { await api('DELETE', '/api/pending'); return; }
-    const updatedAt = Number(data.updatedAt || 0);
-    if (updatedAt && Date.now() - updatedAt > 30 * 60 * 1000) { await api('DELETE', '/api/pending'); return; }
-    if (songsCache.some(s => (s.title || '').toLowerCase() === String(data.title).toLowerCase())) { await api('DELETE', '/api/pending'); showToast('«' + data.title + '» уже есть в ChordBook'); return; }
+    const updatedAt = Number((data && data.updatedAt) || 0);
+    // удаляем только ту песню, которую забрали: бот мог уже положить следующую
+    const done = () => api('DELETE', '/api/pending' + (updatedAt ? '?ts=' + updatedAt : ''));
+    if (!data || !data.title) { await done(); return; }
+    if (updatedAt && Date.now() - updatedAt > 30 * 60 * 1000) { await done(); return; }
+    if (songMatcher(songsCache)(data)) { await done(); showToast('«' + data.title + '» уже есть в ChordBook'); return; }
     const song = { id: uid(), title: String(data.title), artist: String(data.artist || ''), key: CE.isChord(data.key) ? data.key : (detectKeyFromLyrics(data.lyrics) || 'C'),
       bpm: Number(data.bpm) || 0, lyrics: String(data.lyrics || ''), tags: [], updatedAt: Date.now() };
     songsCache = [song, ...songsCache];
     // документ удаляется только ПОСЛЕ успешного сохранения
     const ok = await saveSingleSong(song);
-    if (ok && !hasPending('song', song.id)) await api('DELETE', '/api/pending');
+    if (ok && !hasPending('song', song.id)) await done();
     renderSongs($('search-input').value);
     const t = $('toast');
     t.innerHTML = `«${escapeHtml(song.title)}» добавлена <button class="toast-undo-btn">Открыть</button>`;
@@ -2839,10 +3366,15 @@ let _ceOrig = {};            // bi → нормализованная исход
 let _ceReset = new Set();    // bi, сброшенные к авто
 let _ieHistory = [];
 let _ieInitialSnap = '';
-let _ieStartKeys = [];
 
 const _ieDisp = c => (_ieT || _ieN) ? transposeChord(c, _ieT, _ieN) : c;
-const _ieStore = c => _ieT ? transposeChord(c, -_ieT, _ieN) : c;
+// Новый аккорд пишем в песню её же знаками, а не знаками тональности, в которой её сейчас играют
+let _ieHomeN = null;
+function homeNotation(song) {
+  const cs = lyricsChords(song.lyrics), flats = cs.filter(c => /[A-G]b/.test(c)).length, sharps = cs.filter(c => /[A-H]#/.test(c)).length;
+  return flats !== sharps ? (flats > sharps ? 'flat' : 'sharp') : autoNotation(getSongKey(song));
+}
+const _ieStore = c => _ieT ? transposeChord(c, -_ieT, _ieHomeN) : c;
 
 function _ieParseBlocks(lyrics) {
   return parseSong(lyrics || '', 0).map(b => ({
@@ -2853,27 +3385,26 @@ function _ieParseBlocks(lyrics) {
 function _ieLineUnchanged(l) {
   return l.raw != null && JSON.stringify(lineChords(l.raw)) === JSON.stringify(l.chords) && lineLyric(l.raw) === l.lyric;
 }
+// Строка в том виде, в каком она сохранится (null — пустая)
+function _ieLineRaw(l) {
+  if (_ieLineUnchanged(l)) return l.raw.replace(/\s+$/, '');
+  // текст строки тот же — меняем только аккорды, оставляя их над своими словами
+  if (l.raw != null && lineLyric(l.raw) === l.lyric) return CE.applyChordsToRaw(l.raw, l.chords).replace(/\s+$/, '') || null;
+  // исправили слова — аккорды остаются над своими словами
+  if (l.raw != null && l.lyric && lineLyric(l.raw) && lineChords(l.raw).length) return CE.applyChordsToRaw(CE.retextLine(l.raw, l.lyric), l.chords);
+  return [l.chords.map(c => '[' + c + ']').join(' '), l.lyric].filter(Boolean).join(' ') || null;
+}
 function _ieBuildLyrics(blocks) {
   return blocks.map(b => {
     const out = [];
     if (b.label) out.push('[' + b.label + ']');
     if (b.repeat > 1) out.push('#repeat:' + b.repeat);
-    b.lines.forEach(l => {
-      if (_ieLineUnchanged(l)) { out.push(l.raw.replace(/\s+$/, '')); return; }
-      // текст строки тот же — меняем только аккорды, оставляя их над своими словами
-      if (l.raw != null && lineLyric(l.raw) === l.lyric) {
-        const nr = CE.applyChordsToRaw(l.raw, l.chords).replace(/\s+$/, '');
-        if (nr.trim()) out.push(nr);
-        return;
-      }
-      const cs = l.chords.map(c => '[' + c + ']').join(' ');
-      if (cs || l.lyric) out.push([cs, l.lyric].filter(Boolean).join(' '));
-    });
+    b.lines.forEach(l => { const r = _ieLineRaw(l); if (r != null) out.push(r); });
     return out.join('\n');
   }).filter(s => s.trim()).join('\n\n');
 }
-function _ieSnapshot() { return JSON.stringify({ b: _ieBlocks, l: _ceLayout, r: [..._ceReset] }); }
-function _ieRestore(snap) { const o = JSON.parse(snap); _ieBlocks = o.b; _ceLayout = o.l; _ceReset = new Set(o.r); }
+function _ieSnapshot() { return JSON.stringify({ b: _ieBlocks, l: _ceLayout, o: _ceOrig, r: [..._ceReset] }); }
+function _ieRestore(snap) { const o = JSON.parse(snap); _ieBlocks = o.b; _ceLayout = o.l; _ceOrig = o.o; _ceReset = new Set(o.r); }
 function _ieIsDirty() { return _inlineEditActive && _ieSnapshot() !== _ieInitialSnap; }
 // ─────────── синхронизация аккордов: текст ⇄ квадраты ───────────
 // Правка аккорда в одном режиме сразу переносится в другой: замена, вставка,
@@ -2940,12 +3471,12 @@ function _ieCommit(fn) {
     const r = CE.projectEdits(before[bi].map(_ieDisp), now.map(_ieDisp), _ceGetSquares(bi));
     if (r.applied) { _ceLayout[bi] = CE.normalizeSquares(r.squares); _ceReset.delete(bi); }
   });
-  _ieRedraw();
+  _ieRedraw(); saveEditDraft();
 }
 function _ieUndo() {
   const snap = _ieHistory.pop();
   if (!snap) { showToast('Нечего отменять'); return; }
-  _ieRestore(snap); _ieHidePopups(); _ieRedraw();
+  _ieRestore(snap); _ieHidePopups(); _ieRedraw(); saveEditDraft();
 }
 
 function toggleInlineEdit(song) { if (_inlineEditActive) cancelInlineEdit(); else startInlineEdit(song); }
@@ -2953,12 +3484,13 @@ function startInlineEdit(song) {
   _inlineEditActive = true;
   _inlineEditSong = song;
   _ieMismatchWarned = false;
-  _ieT = transposeOffset; _ieN = getSongNotation(song.id);
+  _ieT = transposeOffset; _ieN = notationAt(song, _ieT); _ieHomeN = homeNotation(song);
   _ieBlocks = _ieParseBlocks(song.lyrics);
   _ceOrig = CE.resolveLayout(song.chordsOnlyLayout, parseSong(song.lyrics, 0));
   _ceLayout = {}; _ceReset = new Set(); _ieHistory = [];
-  _ieStartKeys = CE.blockKeys(_ieBlocks);
+  CE.blockKeys(_ieBlocks).forEach((k, i) => { _ieBlocks[i].sk = k; }); // ключ части на начало правки: по нему она узнаётся после перестановки
   _ieInitialSnap = _ieSnapshot();
+  guardClosing(true);
   document.body.classList.add('inline-editing');
   $('inline-edit-banner').classList.add('visible');
   $('song-inline-edit-btn').classList.add('active');
@@ -2969,6 +3501,7 @@ function startInlineEdit(song) {
 }
 function _ieTeardown() {
   _inlineEditActive = false;
+  guardClosing(false); clearEditDraft();
   _ieBlocks = []; _ceLayout = {}; _ceOrig = {}; _ceReset = new Set(); _ieHistory = [];
   document.body.classList.remove('inline-editing');
   $('inline-edit-banner').classList.remove('visible');
@@ -2977,7 +3510,7 @@ function _ieTeardown() {
 }
 function cancelInlineEdit() {
   const song = songsCache.find(s => s.id === (_inlineEditSong && _inlineEditSong.id)) || _inlineEditSong;
-  const finish = () => { _ieTeardown(); if (song) renderSongView(song); };
+  const finish = () => { _ieTeardown(); if (song) renderSongView(song, null, true); };
   if (_ieIsDirty()) showConfirm({ title: 'Отменить изменения?', msg: 'Все правки этой сессии будут потеряны.', okLabel: 'Отменить правки', onOk: finish });
   else finish();
 }
@@ -3006,21 +3539,23 @@ async function saveInlineEdit() {
   const updated = { ...song, lyrics: _ieBuildLyrics(_ieBlocks), updatedAt: Date.now() };
   const layout = _ieBuildLayout();
   if (layout) updated.chordsOnlyLayout = layout; else delete updated.chordsOnlyLayout;
-  if (_Object_keys_changed(song.chordsOnlyLayout, layout)) delete updated._aiChordsBackup;
+  if (JSON.stringify(song.chordsOnlyLayout || null) !== JSON.stringify(layout || null)) delete updated._aiChordsBackup;
   if (song.arrangement) {
     // переименованные в редакторе части остаются в порядке песни
     const newKeys = CE.blockKeys(_ieBlocks), mapping = {};
-    _ieStartKeys.forEach((k, i) => { if (newKeys[i]) mapping[k] = newKeys[i]; });
-    const arrangement = CE.remapArrangement(song.arrangement, parseSong(updated.lyrics, 0), mapping);
+    const known = [];
+    _ieBlocks.forEach((b, i) => { if (b.sk) { mapping[b.sk] = newKeys[i]; known.push(newKeys[i]); } });
+    CE.blockKeys(parseSong(song.lyrics, 0)).forEach(k => { if (!(k in mapping)) mapping[k] = null; }); // удалённые части
+    const newBlocks = parseSong(updated.lyrics, 0);
+    const arrangement = withNewParts(CE.remapArrangement(song.arrangement, newBlocks, mapping), newBlocks, known);
     if (arrangement) updated.arrangement = arrangement; else delete updated.arrangement;
   }
   replaceSongInCache(updated);
   _ieTeardown();
-  renderSongView(updated);
-  showToast('Сохранено');
+  renderSongView(updated, null, true);
+  showToast(savedMsg('Сохранено'));
   await saveSingleSong(updated);
 }
-function _Object_keys_changed(a, b) { return JSON.stringify(a || null) !== JSON.stringify(b || null); }
 
 $('inline-edit-save').addEventListener('click', saveInlineEdit);
 $('inline-edit-cancel').addEventListener('click', cancelInlineEdit);
@@ -3028,15 +3563,15 @@ $('inline-edit-undo').addEventListener('click', _ieUndo);
 
 function _ieMode() { return getSongEffectiveMode(currentSongId); }
 function _ieDisplayKey() { return _inlineEditSong ? transposeKey(getSongKey(_inlineEditSong), _ieT, _ieN) : 'C'; }
-function _ieTonic() { const k = _ieDisplayKey(); return /m$/.test(k) && !/maj$/.test(k) ? k : k; }
 
 function _ieRedraw() {
   const inner = $('song-content-inner');
   if (!inner || !_inlineEditActive) return;
   const chordsMode = _ieMode() === 'chords';
-  $('inline-edit-label').textContent = chordsMode ? 'Тап по такту — заменить аккорд' : 'Тап по аккорду — заменить, удержание строки — меню';
+  $('inline-edit-label').textContent = chordsMode ? 'Тап по аккорду — заменить' : 'Нажмите на аккорд или строку';
   $('inline-edit-undo').disabled = !_ieHistory.length;
-  inner.innerHTML = (chordsMode ? _ceRenderEditor() : _ieRenderMixedEditor()) + '<button class="ie-add-block-btn" data-act="add-block">＋ Добавить блок</button>';
+  $('inline-edit-save').classList.toggle('is-dirty', _ieIsDirty()); // есть несохранённое — кнопка яркая
+  inner.innerHTML = (chordsMode ? _ceRenderEditor() : _ieRenderMixedEditor()) + '<button class="ie-add-block-btn" data-act="add-block">＋ Добавить часть</button>';
 }
 
 // ─────────── построчный редактор ───────────
@@ -3047,9 +3582,9 @@ function _ieRenderMixedEditor() {
       const chords = l.chords.map((c, ci) => `<span class="chord-badge" data-bi="${bi}" data-li="${li}" data-ci="${ci}">${escapeHtml(_ieDisp(c))}</span>`).join('');
       const lyric = l.lyric ? `<div class="lyric-line">${escapeHtml(l.lyric)}</div>` : (l.chords.length ? '' : '<div class="lyric-line" style="opacity:.35">(пустая строка)</div>');
       return `<div class="ie-line-wrap" data-bi="${bi}" data-li="${li}"><div class="chord-row" data-bi="${bi}" data-li="${li}" style="min-height:${l.chords.length ? 0 : 6}px">${chords}</div>${lyric}</div>`;
-    }).join('') || `<div class="ie-line-wrap" data-bi="${bi}" data-li="-1"><div class="lyric-line" style="opacity:.35">(пустой блок — удержите, чтобы добавить строку)</div></div>`;
+    }).join('') || `<div class="ie-line-wrap" data-bi="${bi}" data-li="-1"><div class="lyric-line" style="opacity:.35">(пусто — нажмите «Текст», чтобы вписать слова и аккорды)</div></div>`;
     const label = `<div class="block-label-card" data-act="rename" data-bi="${bi}">${escapeHtml(b.label || '+ метка')}${b.repeat > 1 ? `<span class="block-repeat-badge">×${b.repeat}</span>` : ''}</div>`;
-    return `<div class="song-card-block" data-bi="${bi}" style="--block-color:${color}">${label}<div class="block-chords">${lines}</div></div>`;
+    return `<div class="song-card-block" data-bi="${bi}" style="--block-color:${color}"><div class="block-header-row">${label}<div class="ce-tools"><button class="ce-tool" data-act="block-text">Текст</button><button class="ce-tool ce-tool-more" data-act="block-menu" aria-label="Действия с частью"><svg class="ico"><use href="#i-more"/></svg></button></div></div><div class="block-chords">${lines}</div></div>`;
   }).join('');
 }
 
@@ -3103,9 +3638,10 @@ function _ceRenderEditor() {
       <div class="ce-head"><span class="ce-label" data-act="rename" data-bi="${bi}">${escapeHtml(b.label || 'Без метки')}</span>
         <span class="ce-mode ${manual ? 'manual' : ''}">${manual ? 'ручная' : 'авто'}</span>
         <div class="ce-tools">
-          <button class="ce-tool" data-act="text" title="Редактировать текстом">✎ Текст</button>
-          <button class="ce-tool" data-act="recompress" title="Найти повторы в том, что набрано">✨ Сжать</button>
-          ${manual ? '<button class="ce-tool" data-act="reset" title="Вернуть авто-анализ">↺ Авто</button>' : ''}
+          <button class="ce-tool" data-act="text" title="Редактировать текстом">Текст</button>
+          <button class="ce-tool" data-act="recompress" title="Найти повторы в том, что набрано">Сжать</button>
+          ${manual ? '<button class="ce-tool" data-act="reset" title="Вернуть авто-анализ">Авто</button>' : ''}
+          <button class="ce-tool ce-tool-more" data-act="block-menu" aria-label="Действия с частью"><svg class="ico"><use href="#i-more"/></svg></button>
         </div></div>
       ${sqHtml || '<div class="ce-preview">В блоке нет аккордов</div>'}
       <button class="ce-add-square" data-act="add-square">＋ Квадрат</button></div>`;
@@ -3124,21 +3660,23 @@ $('song-content-inner').addEventListener('click', e => {
   const sqEl = actEl.closest('.ce-square'), rowEl = actEl.closest('.ce-row');
   const si = sqEl ? +sqEl.dataset.si : -1, ri = rowEl ? +rowEl.dataset.ri : -1;
   switch (act) {
-    case 'add-block': return _ieAddBlock();
+    case 'add-block': return _ieAddBlock(actEl);
+    case 'block-text': return _ieOpenText(bi);
+    case 'block-menu': return _ieBlockMenu(bi, actEl);
     case 'rename': return _ieRename(bi);
     case 'text': return _ceOpenText(bi);
     case 'recompress': return _ceMutate(bi, sq => CE.ops.recompress(sq));
     case 'reset': return showConfirm({ title: 'Вернуть авто-квадраты?', msg: 'Ручная раскладка этого блока будет удалена.', okLabel: 'Вернуть', onOk: () => _ieCommit(() => { delete _ceLayout[bi]; _ceReset.add(bi); }) });
     case 'add-square': {
-      const tonic = _ieTonic();
+      const tonic = _ieDisplayKey();
       _ceMutate(bi, sq => CE.ops.addSquare(sq, null, [tonic]));
       return _ceOpenPopupAt(bi, _ceGetSquares(bi).length - 1, 0, 0);
     }
     case 'sq-inc': return _ceMutate(bi, sq => CE.ops.setSquareRepeat(sq, si, sq[si].repeat + 1));
     case 'sq-dec': return _ceMutate(bi, sq => CE.ops.setSquareRepeat(sq, si, sq[si].repeat - 1));
-    case 'add-row': { const tonic = _ieTonic(); _ceMutate(bi, sq => CE.ops.addRow(sq, si, [tonic])); const s = _ceGetSquares(bi)[si]; return _ceOpenPopupAt(bi, si, s.rows.length - 1, 0); }
+    case 'add-row': { const tonic = _ieDisplayKey(); _ceMutate(bi, sq => CE.ops.addRow(sq, si, [tonic])); const s = _ceGetSquares(bi)[si]; return _ceOpenPopupAt(bi, si, s.rows.length - 1, 0); }
     case 'add-chord': {
-      const tonic = _ieTonic();
+      const tonic = _ieDisplayKey();
       _ceMutate(bi, sq => CE.ops.insertChord(sq, { si, ri, ci: null }, tonic), true);
       return _ceOpenPopupAt(bi, si, ri, _ceGetSquares(bi)[si].rows[ri].chords.length - 1);
     }
@@ -3173,19 +3711,115 @@ function showPrompt({ title, value, placeholder, onOk }) {
 function _ieRename(bi) {
   const b = _ieBlocks[bi]; if (!b) return;
   showPrompt({ title: 'Название блока', value: b.label, placeholder: 'Куплет 1', onOk: v => {
-    const nv = v.trim();
+    const nv = v.replace(/[\[\]]/g, '').trim(); // скобки сломали бы разметку «[Метка]»
     // Блок без метки «склеился» бы с предыдущим при сохранении — запрещаем для всех, кроме первого
     if (!nv && bi > 0) { showToast('У блока должна быть метка'); return; }
     if (nv && !CE.isBlockLabel(nv)) { showToast('Похоже на аккорд — используйте слово, например «Припев»'); return; }
     _ieCommit(() => { b.label = nv; });
   } });
 }
-function _ieAddBlock() {
-  const labels = ['Куплет', 'Припев', 'Бридж', 'Проигрыш', 'Аутро'];
-  const used = new Set(_ieBlocks.map(b => CE.genericLabel(b.label)));
-  const label = labels.find(l => !used.has(CE.genericLabel(l))) || 'Куплет ' + (_ieBlocks.length + 1);
-  _ieCommit(() => { _ieBlocks.push({ label, repeat: 1, lines: [{ chords: [_ieStore(_ieTonic())], lyric: '', raw: null }] }); });
-  setTimeout(() => window.scrollTo(0, document.body.scrollHeight), 60);
+function _ieAddBlock(anchor) {
+  const labels = _ieBlocks.map(b => b.label);
+  openMenu(anchor, PART_LABELS.map(l => ({ label: nextPartLabel(l, labels), onClick: () => {
+    const bi = _ieBlocks.length, chords = _ieMode() === 'chords';
+    _ieCommit(() => { _ieBlocks.push({ label: nextPartLabel(l, labels), repeat: 1, lines: chords ? [{ chords: [_ieStore(_ieDisplayKey())], lyric: '', raw: null }] : [] }); });
+    window.scrollTo(0, document.body.scrollHeight);
+    if (chords) _ceOpenPopupAt(bi, 0, 0, 0); else _ieOpenText(bi); // сразу вводим содержимое
+  } })));
+}
+// Перестановка, копия и удаление частей: order — старые номера в новом порядке.
+// Квадраты хранятся по номеру части, поэтому переезжают вместе с ней.
+function _ieReorder(order) {
+  _ieCommit(() => {
+    const blocks = [], layout = {}, orig = {}, reset = new Set(), used = new Set();
+    order.forEach((from, to) => {
+      const b = JSON.parse(JSON.stringify(_ieBlocks[from]));
+      if (used.has(from)) delete b.sk; else used.add(from); // копия — новая часть
+      blocks.push(b);
+      if (_ceLayout[from]) layout[to] = JSON.parse(JSON.stringify(_ceLayout[from]));
+      if (_ceOrig[from]) orig[to] = _ceOrig[from];
+      if (_ceReset.has(from)) reset.add(to);
+    });
+    _ieBlocks = blocks; _ceLayout = layout; _ceOrig = orig; _ceReset = reset;
+    blocks.forEach((b, i) => _ieSyncedNow.add(i));
+  });
+}
+function _ieBlockMenu(bi, anchor) {
+  const all = _ieBlocks.map((b, i) => i), n = all.length;
+  const swap = to => { const o = all.slice(); [o[bi], o[to]] = [o[to], o[bi]]; _ieReorder(o); _ieFlash(to); };
+  openMenu(anchor, [
+    { stepper: 'Повторить часть', value: () => '×' + _ieBlocks[bi].repeat, onStep: d => { const r = Math.max(1, Math.min(16, _ieBlocks[bi].repeat + d)); if (r !== _ieBlocks[bi].repeat) _ieCommit(() => { _ieBlocks[bi].repeat = r; }); } },
+    { label: 'Переименовать', onClick: () => _ieRename(bi) },
+    _ieBlocks[bi].label && { label: 'Копировать ниже', onClick: () => { _ieReorder([...all.slice(0, bi + 1), bi, ...all.slice(bi + 1)]); _ieFlash(bi + 1); showToast('Копия добавлена ниже'); } },
+    bi > 0 && _ieBlocks[bi].label && _ieBlocks[bi - 1].label && { label: 'Переместить выше', onClick: () => swap(bi - 1) },
+    bi < n - 1 && _ieBlocks[bi].label && { label: 'Переместить ниже', onClick: () => swap(bi + 1) },
+    n > 1 && { label: 'Удалить часть', danger: true, onClick: () => {
+      _ieReorder(all.filter(i => i !== bi));
+      const depth = _ieHistory.length;
+      showToastAction('Часть удалена', 'Вернуть', () => { if (_inlineEditActive && _ieHistory.length === depth) _ieUndo(); else showToast('Нажмите ↶, чтобы отменить по шагам'); });
+    } },
+  ]);
+}
+// Показать, куда встала часть
+function _ieFlash(bi) {
+  const el = document.querySelector(`#song-content-inner [data-bi="${bi}"]`); if (!el) return;
+  if (el.scrollIntoView) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  el.classList.add('ie-flash'); setTimeout(() => el.classList.remove('ie-flash'), 900);
+}
+
+// ─────────── текст части целиком (слова с аккордами) ───────────
+let _ieTextBi = -1;
+const _ieShown = l => { const raw = _ieLineRaw(l); return raw == null ? '' : _ieT || _ieN ? CE.applyChordsToRaw(raw, lineChords(raw).map(_ieDisp)) : raw; };
+function _ieOpenText(bi) {
+  _ieTextBi = bi;
+  $('ie-text-title').textContent = _ieBlocks[bi].label || 'Текст части';
+  $('ie-text-input').value = _ieBlocks[bi].lines.map(_ieShown).join('\n');
+  chordTools($('ie-text-chords'), $('ie-text-input'), _ieDisplayKey());
+  openOverlay('overlay-ie-text');
+  if (!_ieBlocks[bi].lines.length) $('ie-text-input').focus();
+}
+const _ieTextDirty = () => _ieTextBi >= 0 && !!_ieBlocks[_ieTextBi] && $('ie-text-input').value !== _ieBlocks[_ieTextBi].lines.map(_ieShown).join('\n');
+function _ieSaveText() {
+  const b = _ieBlocks[_ieTextBi]; if (!b) { closeOverlay('overlay-ie-text'); return; }
+  if (_ieTextDirty()) {
+    // нетронутые строки берём как были: их аккорды не проходят через транспонирование туда и обратно
+    const old = new Map(b.lines.map(l => [_ieShown(l), l]));
+    const fresh = _ieParseBlocks('[' + (b.label || 'Куплет') + ']\n' + $('ie-text-input').value);
+    fresh.forEach(f => { f.lines = f.lines.map(l => old.get(l.raw.replace(/\s+$/, '')) || { chords: l.chords.map(_ieStore), lyric: l.lyric, raw: CE.applyChordsToRaw(l.raw, l.chords.map(_ieStore)) }); });
+    const first = fresh.shift() || { lines: [] }, bi = _ieTextBi;
+    if (fresh.length) { // вписали новые метки — получились новые части; номера следующих сдвигаются
+      const shift = o => Object.fromEntries(Object.entries(o).map(([k, v]) => [+k > bi ? +k + fresh.length : +k, v]));
+      _ieCommit(() => {
+        b.lines = first.lines; _ieBlocks.splice(bi + 1, 0, ...fresh);
+        _ceLayout = shift(_ceLayout); _ceOrig = shift(_ceOrig); _ceReset = new Set([..._ceReset].map(k => k > bi ? k + fresh.length : k));
+        _ieBlocks.forEach((x, i) => { if (i !== bi) _ieSyncedNow.add(i); });
+      });
+    } else _ieCommit(() => { b.lines = first.lines; });
+  }
+  closeOverlay('overlay-ie-text');
+}
+$('ie-text-save').addEventListener('click', _ieSaveText);
+
+// ─────────── черновик правок: звонок или закрытое приложение их не стирают ───────────
+function saveEditDraft() {
+  if (!_inlineEditActive || !_inlineEditSong) return;
+  if (!_ieIsDirty()) { clearEditDraft(); return; }
+  LS.set(teamKey('cb_edit_draft'), { id: _inlineEditSong.id, base: _inlineEditSong.updatedAt || 0, t: _ieT, n: _ieN, snap: _ieSnapshot() });
+}
+function clearEditDraft() { try { localStorage.removeItem(teamKey('cb_edit_draft')); } catch {} }
+function offerEditDraft(song) {
+  const d = LS.get(teamKey('cb_edit_draft'), null);
+  if (!d || d.id !== song.id || _inlineEditActive) return;
+  if (d.base !== (song.updatedAt || 0)) { clearEditDraft(); return; } // песню с тех пор изменили
+  showConfirm({ title: 'Продолжить правку?', msg: `В песне «${song.title}» остались несохранённые изменения.`, okLabel: 'Продолжить', cancelLabel: 'Удалить их', mustChoose: true, onCancel: clearEditDraft, onOk: () => {
+    if (currentSongId !== song.id) return;
+    performanceMode = false;
+    if (transposeOffset !== d.t) setTransposeOffset(d.t);
+    startInlineEdit(liveSong(song));
+    _ieN = d.n; _ieHistory.push(_ieInitialSnap);
+    try { _ieRestore(d.snap); } catch { _ieRestore(_ieInitialSnap); }
+    _ieRedraw();
+  } });
 }
 
 // ─────────── попапы ───────────
@@ -3255,7 +3889,7 @@ function _ieOpenLinePopup(wrap) {
 }
 $('ie-line-addchord').addEventListener('click', () => {
   const ctx = _ieLineCtx; if (!ctx) return; _ieHidePopups();
-  _ieCommit(() => { _ieBlocks[ctx.bi].lines[ctx.li].chords.push(_ieStore(_ieTonic())); });
+  _ieCommit(() => { _ieBlocks[ctx.bi].lines[ctx.li].chords.push(_ieStore(_ieDisplayKey())); });
   const ci = _ieBlocks[ctx.bi].lines[ctx.li].chords.length - 1;
   const b = document.querySelector(`#song-content-inner .chord-badge[data-bi="${ctx.bi}"][data-li="${ctx.li}"][data-ci="${ci}"]`);
   if (b) _ieOpenChordPopup(b);
@@ -3263,11 +3897,11 @@ $('ie-line-addchord').addEventListener('click', () => {
 $('ie-line-text').addEventListener('click', () => {
   const ctx = _ieLineCtx; if (!ctx) return; _ieHidePopups();
   const line = _ieBlocks[ctx.bi].lines[ctx.li];
-  showPrompt({ title: 'Текст строки', value: line.lyric, onOk: v => _ieCommit(() => { line.lyric = v.replace(/\[[^\]]*\]/g, '').trim(); }) });
+  showPrompt({ title: 'Слова строки', value: line.lyric, onOk: v => _ieCommit(() => { line.lyric = v.replace(/\[[^\]]*\]/g, '').trim(); }) });
 });
 $('ie-line-add').addEventListener('click', () => {
   const ctx = _ieLineCtx; if (!ctx) return; _ieHidePopups();
-  _ieCommit(() => { _ieBlocks[ctx.bi].lines.splice(ctx.li + 1, 0, { chords: [_ieStore(_ieTonic())], lyric: '', raw: null }); });
+  _ieCommit(() => { _ieBlocks[ctx.bi].lines.splice(ctx.li + 1, 0, { chords: [_ieStore(_ieDisplayKey())], lyric: '', raw: null }); });
 });
 $('ie-line-del').addEventListener('click', () => {
   const ctx = _ieLineCtx; if (!ctx) return; _ieHidePopups();
@@ -3370,6 +4004,7 @@ function _pressEnd(x, y) {
   const p = _press; _press = null;
   if (p.long) return;
   if (p.badge) { if (p.badge.closest('.ce-row')) _ceOpenPopup(p.badge); else _ieOpenChordPopup(p.badge); }
+  else if (p.line) _ieOpenLinePopup(p.line); // меню строки по обычному тапу: про удержание никто не догадывался
 }
 const inner0 = $('song-content-inner');
 inner0.addEventListener('touchstart', e => { _lastTouch = Date.now(); if (e.touches.length === 1) _pressStart(e.touches[0].clientX, e.touches[0].clientY, e.target); }, { passive: true });
@@ -3483,7 +4118,9 @@ async function loadTeams() {
   return true;
 }
 async function checkAdmin() {
-  await loadTeams();
+  const team = currentTeam, noTeam = _noTeam;
+  // меня исключили из команды (или включили команды) — открываем доступную, а не подмешиваем её к старой
+  if (await loadTeams() && (currentTeam !== team || _noTeam !== noTeam)) await enterTeam();
   $('admin-section').style.display = _isAdmin ? '' : 'none';
   $('admin-legacy').style.display = _isAdmin && _legacyOpen ? '' : 'none';
   return _isAdmin;
@@ -3504,25 +4141,7 @@ $('admin-migrate-btn').addEventListener('click', () => showConfirm({
     _cursor = 0; await pull();
   }
 }));
-$('admin-trash-btn').addEventListener('click', async () => {
-  const box = $('admin-trash'); box.textContent = 'Загружаем…';
-  const r = await api('GET', teamBase() + '/trash');
-  if (!r.ok) { box.textContent = 'Не удалось: ' + r.error; return; }
-  const list = (r.data.songs || []).sort((x, y) => (y.deletedAt || 0) - (x.deletedAt || 0));
-  if (!list.length) { box.textContent = 'Корзина пуста'; return; }
-  box.innerHTML = list.map(s => `<div class="sync-song-row"><div class="sync-song-info"><div class="sync-song-title">${escapeHtml(s.title)}</div>
-    <div class="sync-song-keys">${s.deletedAt ? new Date(s.deletedAt).toLocaleString('ru') : ''}</div></div>
-    <button class="ctrl-btn" data-restore="${escapeHtml(s.id)}">Восстановить</button></div>`).join('');
-});
-$('admin-trash').addEventListener('click', async e => {
-  const b = e.target.closest('[data-restore]'); if (!b) return;
-  b.disabled = true;
-  const r = await api('POST', teamBase() + '/restore/songs/' + encodeURIComponent(b.dataset.restore));
-  if (!r.ok) { b.disabled = false; showToast('Не удалось: ' + r.error); return; }
-  b.closest('.sync-song-row').remove();
-  await pull();
-  showToast('Восстановлено: ' + r.data.item.title);
-});
+$('admin-trash-btn').addEventListener('click', () => loadTrash($('admin-trash')));
 
 // ═══════════════════════════════════════════
 //  КОМАНДЫ: выбор, участники, приглашения, создание
@@ -3542,13 +4161,24 @@ async function switchTeam(id) {
   await flush().catch(() => {});
   currentTeam = id; _noTeam = false;
   LS.set('cb_team', id);
+  await enterTeam();
+}
+// Показать библиотеку команды currentTeam: своя очередь, свой курсор, своя база на устройстве
+async function enterTeam() {
   loadTeamState();
   songsCache = []; setlistsCache = []; _snap.song = {}; _snap.setlist = {};
-  _renderCache.clear(); _detectedKeyCache.clear();
+  _idbStale = false; _unconfirmed.clear();
+  _renderCache.clear(); _detectedKeyCache.clear(); _wordsCache.clear();
   setlistContext = null; currentSongId = null; currentSetlistId = null;
   updateTeamBar();
   if (currentPage !== 'songs' && currentPage !== 'setlists') showPage('songs'); else refreshVisible();
-  await loadData();
+  if (!_noTeam) await loadData();
+}
+// Стереть библиотеку команды с устройства
+async function forgetTeam(id) {
+  const suffix = !id || id === 'main' ? '' : '_' + id;
+  ['cb_outbox', 'cb_cursor'].forEach(k => { try { localStorage.removeItem(k + suffix); } catch {} });
+  await IDB.drop(id).catch(() => {});
 }
 $('team-chip').addEventListener('click', e => {
   const items = [];
@@ -3626,17 +4256,23 @@ function renderTeamDrawer(d) {
   onIf('team-trash', () => loadTrash($('team-trash-list')));
   onIf('team-import', () => openTeamImport($('team-import-box')));
   onIf('team-leave', () => showConfirm({ title: 'Выйти из команды?', msg: 'Песни команды пропадут с этого устройства. Вернуться можно по ссылке-приглашению.', okLabel: 'Выйти', onOk: async () => {
+    await flush().catch(() => {}); // последние правки — команде
+    const left = currentTeam;
     const r = await api('DELETE', teamBase() + '/members/' + myId);
     if (!r.ok) { showToast('Не удалось: ' + r.error); return; }
     closeOverlay('overlay-team');
-    _teams = _teams.filter(t => t.id !== currentTeam);
-    const next = _teams[0] ? _teams[0].id : null;
-    if (next) await switchTeam(next); else { currentTeam = null; LS.set('cb_team', null); _noTeam = !_legacyOpen; songsCache = []; setlistsCache = []; updateTeamBar(); refreshVisible(); }
+    _teams = _teams.filter(t => t.id !== left);
+    currentTeam = _teams[0] ? _teams[0].id : null;
+    _noTeam = !currentTeam && !_legacyOpen;
+    LS.set('cb_team', currentTeam);
+    await forgetTeam(left);
+    await enterTeam();
   } }));
   $('team-body').querySelectorAll('[data-remove-member]').forEach(b => b.addEventListener('click', () => showConfirm({
-    title: 'Удалить участника?', msg: `${b.dataset.name || 'Участник'} потеряет доступ к песням команды.`, okLabel: 'Удалить', onOk: async () => {
+    title: 'Удалить участника?', msg: `${b.dataset.name || 'Участник'} потеряет доступ к песням команды. Ссылка-приглашение сменится, чтобы по старой нельзя было вернуться.`, okLabel: 'Удалить', onOk: async () => {
       const r = await api('DELETE', teamBase() + '/members/' + b.dataset.removeMember);
       if (!r.ok) { showToast('Не удалось: ' + r.error); return; }
+      showToast('Участник удалён. Новым участникам отправляйте новую ссылку', 5000);
       openTeamDrawer();
     } })));
 }
@@ -3655,9 +4291,9 @@ function openTeamImport(box) {
     const base = t.id ? '/api/t/' + encodeURIComponent(t.id) : '/api';
     const r = await api('GET', base + '/sync?since=0');
     if (!r.ok) { box.innerHTML = '<div class="format-hint">Не удалось: ' + escapeHtml(r.error) + '</div>'; return; }
-    const have = new Set(songsCache.map(x => _titleKey(x.title)));
+    const match = songMatcher(songsCache);
     const songs = (r.data.songs || []).filter(x => !x.deleted)
-      .map(x => ({ ...x, _dup: have.has(_titleKey(x.title)) }))
+      .map(x => ({ ...x, _dup: !!match(x) }))
       .sort((a, b) => a._dup - b._dup || String(a.title).localeCompare(String(b.title), 'ru'));
     _imp = { songs, picked: new Set(songs.filter(x => !x._dup).map(x => x.id)), q: '', srcName: t.name, target: currentTeam, box };
     renderTeamImport();
@@ -3697,8 +4333,9 @@ async function runTeamImport() {
   const go = $('imp-go'); go.disabled = true;
   const src = m.songs.filter(x => m.picked.has(x.id));
   const list = src.map(x => {
-    const c = { ...stripLocal(x), id: uid(), updatedAt: Date.now() };
-    delete c._dup; delete c._aiChordsBackup; delete c.deleted; delete c.deletedAt; delete c.deletedBy;
+    x._newId = x._newId || uid(); // при повторе после обрыва связи id те же — дубликатов не будет
+    const c = { ...stripLocal(x), id: x._newId, updatedAt: Date.now() };
+    delete c._dup; delete c._newId; delete c._aiChordsBackup; delete c.deleted; delete c.deletedAt; delete c.deletedBy; delete c.deletedByName;
     return c;
   });
   let done = 0;
@@ -3710,7 +4347,8 @@ async function runTeamImport() {
       src.slice(0, i).forEach(x => { m.picked.delete(x.id); x._dup = true; }); // уже перенесённые не отправляем повторно
       await pull(); renderTeamImport(); return;
     }
-    done += ((r.data && r.data.created) || []).length;
+    const d = r.data || {}; // skipped — записаны прошлой попыткой
+    done += (d.created || []).length + (d.skipped || []).length;
   }
   await pull();
   refreshVisible();
@@ -3729,7 +4367,7 @@ async function loadTrash(box) {
     <button class="ctrl-btn" data-restore="${escapeHtml(s.id)}">Восстановить</button></div>`).join('');
 }
 document.addEventListener('click', async e => {
-  const b = e.target.closest('#team-trash-list [data-restore]'); if (!b) return;
+  const b = e.target.closest('[data-restore]'); if (!b) return;
   b.disabled = true;
   const r = await api('POST', teamBase() + '/restore/songs/' + encodeURIComponent(b.dataset.restore));
   if (!r.ok) { b.disabled = false; showToast('Не удалось: ' + r.error); return; }
@@ -3828,7 +4466,7 @@ async function copySongToTeam(song, team) {
 let _arr = null; // { songId, items, blocks, analysis }
 function openArrangementEditor(song) {
   if (_inlineEditActive) { showToast('Сначала сохраните или отмените редактирование'); return; }
-  const notation = getSongNotation(song.id);
+  const notation = notationAt(song, transposeOffset);
   const blocks = parseSong(song.lyrics, transposeOffset, notation);
   const analysis = CE.analyzeSong(blocks, song.chordsOnlyLayout, transposeOffset, notation);
   const items = CE.resolveArrangement(song.arrangement, blocks, analysis).map(it => ({ ref: it.ref, repeat: it.repeat }));
@@ -3921,6 +4559,35 @@ $('arr-save').addEventListener('click', async () => {
 // ═══════════════════════════════════════════
 //  INIT
 // ═══════════════════════════════════════════
+// ── Где остановились: вернулись в Telegram через минуту — открыта та же песня на том же месте ──
+const SESSION_TTL = 4 * 3600 * 1000;
+function saveSession() {
+  if (_booting || _noTeam) return;
+  LS.set('cb_session', { ts: Date.now(), team: currentTeam, page: currentPage, song: currentPage === 'song-view' ? currentSongId : null, sl: currentSetlistId, index: setlistContext ? setlistContext.index : -1, perf: performanceMode, y: Math.round(window.scrollY || 0) });
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden) { saveSession(); saveDraft(); saveEditDraft(); } });
+window.addEventListener('pagehide', () => { saveSession(); saveDraft(); saveEditDraft(); });
+function restoreSession() {
+  const s = LS.get('cb_session', null);
+  if (!s || currentPage !== 'songs' || Date.now() - s.ts > SESSION_TTL || (s.team || null) !== (currentTeam || null)) return;
+  const sl = s.sl && getSlById(s.sl);
+  if (s.page === 'setlists') { showPage('setlists'); return; }
+  if (sl) currentSetlistId = sl.id;
+  if (s.page === 'setlist-view' && sl) { openSetlist(sl.id); return; }
+  if (s.page !== 'song-view' || !songsCache.some(x => x.id === s.song)) return;
+  let ctx = null;
+  if (sl && s.index >= 0) { const ids = setlistSongIds(sl), i = ids.indexOf(s.song); if (i >= 0) ctx = { songs: ids, index: i, slId: sl.id }; }
+  _songScrollTo = s.y || 0; performanceMode = !!s.perf;
+  openSong(s.song, ctx);
+}
+
+// ── Клавиатура: окна и панели поднимаются над ней (на iPhone она ложится поверх страницы) ──
+if (window.visualViewport) {
+  const vv = window.visualViewport;
+  const onVv = () => { const kb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop)); document.documentElement.style.setProperty('--kb', (kb > 80 ? kb : 0) + 'px'); };
+  vv.addEventListener('resize', onVv); vv.addEventListener('scroll', onVv);
+}
+
 applyTheme(currentTheme());
 applyFontSize();
 applyDensityMode();
@@ -3928,35 +4595,23 @@ applyGlobalViewMode();
 initTelegram();
 // Быстрый запуск: сначала показываем библиотеку с устройства (IndexedDB), сеть — следом.
 // «Кто я» (/api/me) и синхронизация идут параллельно, а не друг за другом.
-async function loadLocal() {
-  try {
-    const [idbSongs, idbSetlists] = await Promise.all([IDB.getAllSongs(), IDB.getAllSetlists()]);
-    songsCache = idbSongs; setlistsCache = idbSetlists;
-    rebuildSnap('song'); rebuildSnap('setlist');
-    refreshVisible();
-    return idbSongs.length > 0;
-  } catch (e) { console.warn('IDB load error', e); return false; }
-}
-async function syncNow() {
-  if (!_cursor && songsCache.length) showSyncStatus('Загружаем библиотеку…');
-  const ok = await pull();
-  if (ok) hideSyncStatus(); else showSyncState(_syncState, SYNC_MSG[_syncState]);
-  return ok;
-}
 const _appReady = (async function init() {
   showPage('songs');
   await migrateFromLocalStorage();
   const prevTeam = currentTeam;
   await loadLocal();
+  if (!((tg && tg.initDataUnsafe) || {}).start_param) { _booting = false; restoreSession(); _booting = !songsCache.length; }
   // уже синхронизировались раньше — догоняем изменения, не дожидаясь /api/me
   const early = navigator.onLine && _cursor ? pull().catch(() => false) : Promise.resolve(false);
   const online = await loadTeams().catch(() => false);
   const earlyOk = await early;
-  if (online && currentTeam !== prevTeam) { loadTeamState(); await loadLocal(); }
+  if (online && currentTeam !== prevTeam) { loadTeamState(); songsCache = []; setlistsCache = []; await loadLocal(); }
   if (online) await handleStartParam();
-  if (_noTeam) { refreshVisible(); return; }
+  if (_noTeam) { _booting = false; refreshVisible(); return; }
   if (currentTeam !== prevTeam || !earlyOk) await syncNow();
   else hideSyncStatus();
+  _booting = false;
+  if (!songsCache.length || (currentPage === 'setlists' && !setlistsCache.length)) refreshVisible(); // «Загружаем…» → итог
   startSync();
   await checkPendingSongFromBot();
   setTimeout(updateHeaderHeight, 100);

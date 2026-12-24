@@ -159,6 +159,19 @@
   }
 
   // Возвращает { chords: [...], repeat: n, lyric: '...' } для строки исходного текста.
+  // Тактовая запись: «||: [Eb] | [Ab] :|| (×2)», «| [Fm] | [Bb] |», «[C] % [G] %».
+  // Если кроме тактовых черт и повтора в строке ничего нет — это строка аккордов.
+  // Возвращает { repeat } или null. «||: … :||» без числа = ×2.
+  function barLine(text) {
+    var t = String(text || '').trim();
+    if (!t) return { repeat: 1 };
+    var hasRep = /\|\|?:|:\|\|?/.test(t);
+    var rest = t.replace(/\|\|?:|:\|\|?|\|\||[|%\/\.\-–—]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!rest) return { repeat: hasRep ? 2 : 1 };
+    var m = LINE_REPEAT_RE.exec(rest);
+    if (m) return { repeat: parseInt(m[1] || m[2], 10) || 1 };
+    return null;
+  }
   function parseLine(line) {
     var chords = [];
     String(line || '').replace(/\[([^\]]+)\]/g, function (_, inner) {
@@ -168,8 +181,8 @@
     });
     var lyric = String(line || '').replace(/\[[^\]]+\]/g, '').trim();
     var repeat = 1;
-    var m = LINE_REPEAT_RE.exec(lyric);
-    if (chords.length && m) { repeat = parseInt(m[1] || m[2], 10) || 1; lyric = ''; }
+    var bars = chords.length ? barLine(lyric) : null;
+    if (bars) { repeat = bars.repeat; lyric = ''; }
     return { chords: chords, repeat: Math.max(1, Math.min(99, repeat)), lyric: lyric };
   }
 
@@ -344,9 +357,9 @@
   // квадрат из одной строки: repeat строки «поднимается» в repeat квадрата.
   function normalizeSquares(squares) {
     var out = [];
-    (squares || []).forEach(function (sq) {
-      if (!sq) return;
-      var rows = (sq.rows || []).map(function (r) {
+    (Array.isArray(squares) ? squares : []).forEach(function (sq) {
+      if (!sq || !Array.isArray(sq.rows)) return; // повреждённые данные не должны ронять экран песни
+      var rows = sq.rows.map(function (r) {
         return { chords: toChordArray(r), repeat: clampRep(r && r.repeat) };
       }).filter(function (r) { return r.chords.length; });
       if (!rows.length) return;
@@ -987,7 +1000,7 @@
     text += raw.slice(last);
     return { tokens: out, text: text };
   }
-  function isChordOnlyText(text) { var t = String(text || '').trim(); return !t || LINE_REPEAT_RE.test(t); }
+  function isChordOnlyText(text) { return !!barLine(text); }
   function nextWordStart(text, off) {
     var i = off;
     while (i < text.length && !/\s/.test(text[i])) i++;
@@ -1009,6 +1022,17 @@
       if (o.t === 'ins') items.push({ chord: newChords[o.j], ins: true });
       else items.push({ chord: newChords[o.j], off: toks[o.i].off, col: toks[o.i].col });
     });
+    // тактовая запись («| [Fm] | [Bb] |», «||: … :||») — черты и повтор остаются на месте
+    if (/[|%]/.test(text) && isChordOnlyText(text)) {
+      var r2 = '', cur2 = 0, prev2 = toks.length ? toks[0].off : 0;
+      items.forEach(function (it, n) {
+        var off = it.ins ? prev2 : it.off;
+        off = Math.max(off, cur2);
+        r2 += text.slice(cur2, off) + (it.ins && n > 0 ? ' ' : '') + '[' + it.chord + ']' + (it.ins && n === 0 ? ' ' : '');
+        cur2 = off; prev2 = off;
+      });
+      return r2 + text.slice(cur2);
+    }
     if (isChordOnlyText(text)) {
       if (!items.length) return '';
       // строка выровнена над текстом (отступ или пробелы шире одного) — держим колонки; иначе просто через пробел
@@ -1034,6 +1058,28 @@
       cursor = off; prevOff = off;
     });
     return res + text.slice(cursor);
+  }
+
+  // Текст строки исправили (опечатка, замена слова) — аккорды остаются над своими словами.
+  // Неизменённые начало и конец строки сохраняют места точно, внутри правки аккорд
+  // встаёт пропорционально, на ближайшее начало слова.
+  function retextLine(raw, newText) {
+    var p = chordTokens(raw), old = p.text.trim(), txt = String(newText || '').trim();
+    var lead = p.text.length - p.text.replace(/^\s+/, '').length;
+    var max = Math.min(old.length, txt.length), pre = 0, suf = 0;
+    while (pre < max && old[pre] === txt[pre]) pre++;
+    while (suf < max - pre && old[old.length - 1 - suf] === txt[txt.length - 1 - suf]) suf++;
+    var oMid = old.length - pre - suf, nMid = txt.length - pre - suf, prev = 0, out = '', cursor = 0;
+    p.tokens.forEach(function (t) {
+      var o = Math.max(0, Math.min(old.length, t.off - lead)), at;
+      if (o >= old.length - suf) at = o + txt.length - old.length;
+      else if (o < pre) at = o;
+      else at = snapToWord(txt, pre + Math.round((o - pre) / Math.max(1, oMid) * nMid));
+      at = Math.max(prev, Math.min(txt.length, at));
+      out += txt.slice(cursor, at) + '[' + t.chord + ']';
+      cursor = prev = at;
+    });
+    return out + txt.slice(cursor);
   }
 
   // Раскладка строк блока для показа «аккорд над словом».
@@ -1070,7 +1116,7 @@
         var rep = parseLine(raw).repeat, next = lines[i + 1];
         var np = next != null && String(next).trim() ? chordTokens(next) : null;
         // строка аккордов над строкой текста (в тексте могут быть и свои аккорды) — объединяем
-        if (rep === 1 && np && !isChordOnlyText(np.text) && !/^\s*\[[^\]]+\]\s*$/.test(next)) {
+        if (rep === 1 && np && !/[|%]/.test(p.text) && !isChordOnlyText(np.text) && !/^\s*\[[^\]]+\]\s*$/.test(next)) {
           var lead = np.text.length - np.text.replace(/^\s+/, '').length;
           var txt = np.text.trim();
           var chords = toks.map(function (t) { return { chord: t.chord, at: colToAt(txt, t.col - lead) }; })
@@ -1408,7 +1454,7 @@
     parseSquaresText: parseSquaresText, squaresToText: squaresToText,
     parseChordsOnlyText: parseChordsOnlyText, buildLayoutFromText: buildLayoutFromText, layoutToText: layoutToText,
     analyzeSong: analyzeSong, songForm: songForm,
-    alignOps: alignOps, projectEdits: projectEdits, projectSlotEdits: projectSlotEdits, reskinSquares: reskinSquares, chordTokens: chordTokens, applyChordsToRaw: applyChordsToRaw,
+    alignOps: alignOps, projectEdits: projectEdits, projectSlotEdits: projectSlotEdits, reskinSquares: reskinSquares, chordTokens: chordTokens, applyChordsToRaw: applyChordsToRaw, retextLine: retextLine,
     chordLines: chordLines, snapToWord: snapToWord,
     ops: {
       setChord: setChord, insertChord: insertChord, removeChord: removeChord, moveChord: moveChord,
@@ -1419,7 +1465,6 @@
     },
     normalizeArrangement: normalizeArrangement, defaultArrangement: defaultArrangement, resolveArrangement: resolveArrangement,
     isDefaultArrangement: isDefaultArrangement, uniqueParts: uniqueParts, remapArrangement: remapArrangement, arrOps: arrOps,
-    chordHtml: chordHtml,
     diatonicChords: diatonicChords, preferredNotation: preferredNotation,
     squaresToHtml: squaresToHtml, escapeHtml: esc
   };

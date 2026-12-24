@@ -4,20 +4,14 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self' https://telegram.org https://fonts.googleapis.com https://fonts.gstatic.com; script-src 'self' 'unsafe-inline' https://telegram.org; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; connect-src https://chordbook-api.elapsov57.workers.dev https://chordbook-improve.elapsov57.workers.dev; media-src 'self' blob:; img-src 'self' data:; worker-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' https://telegram.org https://fonts.googleapis.com https://fonts.gstatic.com; script-src 'self' https://telegram.org; object-src 'none'; base-uri 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; connect-src https://chordbook-api.elapsov57.workers.dev https://chordbook-improve.elapsov57.workers.dev; media-src 'self' blob:; img-src 'self' data:; worker-src 'none'">
 <title>ChordBook</title>
-<script>
-(function() {
-  if ('serviceWorker' in navigator) navigator.serviceWorker.getRegistrations().then(r => r.forEach(x => x.unregister())).catch(()=>{});
-  if ('caches' in window) caches.keys().then(keys => keys.forEach(k => caches.delete(k))).catch(()=>{});
-})();
-</script>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="preconnect" href="https://chordbook-api.elapsov57.workers.dev" crossorigin>
-<!-- шрифты не блокируют первую отрисовку -->
-<link href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700;800&family=Barlow+Condensed:wght@500;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<!-- шрифты не блокируют первую отрисовку: media="all" ставит app.js -->
+<link id="fonts-css" href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700;800&family=Barlow+Condensed:wght@500;600;700&display=swap" rel="stylesheet" media="print">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body class="page-list">
@@ -39,6 +33,10 @@
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M5 7h14M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
   <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
   <symbol id="i-grip" viewBox="0 0 24 24"><path d="M5 9h14M5 15h14"/></symbol>
+  <symbol id="i-stage" viewBox="0 0 24 24"><path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></symbol>
+  <symbol id="i-fold" viewBox="0 0 24 24"><path d="M7 4l5 5 5-5M7 20l5-5 5 5"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
   <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
   <symbol id="i-sync" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8M4 13a8 8 0 0 0 14.3 4.9L20 16M4 4v4h4M20 20v-4h-4"/></symbol>
 </svg>
@@ -56,14 +54,15 @@
 </div>
 <div class="search-wrap" id="search-wrap">
   <span class="search-icon"><svg class="ico"><use href="#i-search"/></svg></span>
-  <input class="search-input" id="search-input" type="search" placeholder="Название, автор или строка" autocomplete="off" aria-label="Поиск песен">
+  <input class="search-input" id="search-input" type="search" placeholder="Название, автор или строка" autocomplete="off" enterkeyhint="search" aria-label="Поиск песен">
+  <button class="search-clear" id="search-clear" aria-label="Очистить поиск" style="display:none"><svg class="ico"><use href="#i-x"/></svg></button>
 </div>
 <div class="search-stats" id="search-stats"></div>
 <div class="sort-chips" id="sort-chips" style="display:none">
   <button class="sort-chip active" data-sort="recent">Недавние</button>
   <button class="sort-chip" data-sort="alpha">А–Я</button>
+  <div class="tag-filter-bar" id="tag-filter-bar" role="group" aria-label="Фильтр по тегу"></div>
 </div>
-<div class="tag-filter-bar" id="tag-filter-bar" style="display:none"></div>
 
 <div class="page active" id="page-songs"><div id="songs-container"></div></div>
 <div class="page" id="page-setlists"><div id="setlists-container"></div></div>
@@ -96,7 +95,7 @@
   <input id="ie-cp-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" maxlength="14" placeholder="Am">
   <div class="ce-palette" id="ie-cp-palette"></div>
   <div class="chord-popup-row1">
-    <button class="chord-popup-delete" id="ie-cp-del">🗑 Удалить</button>
+    <button class="chord-popup-delete" id="ie-cp-del">Удалить</button>
     <button class="chord-popup-ok" id="ie-cp-ok">OK</button>
   </div>
 </div>
@@ -104,10 +103,10 @@
 <!-- POPUP: строка в построчном редакторе -->
 <div class="chord-edit-popup" id="ie-line-popup">
   <div style="font-size:11px;font-weight:700;color:var(--muted);text-align:center">Строка</div>
-  <button class="chord-popup-soft" id="ie-line-addchord">🎵 Добавить аккорд</button>
-  <button class="chord-popup-soft" id="ie-line-text">✎ Текст строки</button>
-  <button class="chord-popup-soft" id="ie-line-add">＋ Добавить строку ниже</button>
-  <button class="chord-popup-delete" id="ie-line-del">🗑 Удалить строку</button>
+  <button class="chord-popup-soft" id="ie-line-addchord">Добавить аккорд</button>
+  <button class="chord-popup-soft" id="ie-line-text">Исправить слова</button>
+  <button class="chord-popup-soft" id="ie-line-add">Добавить строку ниже</button>
+  <button class="chord-popup-delete" id="ie-line-del">Удалить строку</button>
 </div>
 
 <!-- Выбор аккорда в редакторе квадратов (нижняя панель) -->
@@ -135,14 +134,25 @@
     <div class="drawer-handle"></div>
     <div class="drawer-header">
       <div class="drawer-title" id="add-song-title">Добавить песню</div>
-      <button class="drawer-close" data-close="overlay-add-song" aria-label="Закрыть">✕</button>
+      <button class="ctrl-btn drawer-side-btn" id="form-import-btn">Импорт</button>
+      <button class="drawer-close" data-close="overlay-add-song" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button>
     </div>
-    <div class="hint-box">
-      <strong>Формат:</strong> аккорды в квадратных скобках прямо в тексте <code>[Am]Слова [F]песни</code> или строкой над словами <code>[Am] [F] [C]</code>. Повтор строки — <code>[Am] [F] x4</code>.
+    <div class="draft-note" id="draft-note" style="display:none"><span id="draft-note-text"></span><button type="button" id="draft-reset">Начать заново</button></div>
+    <div class="form-row form-row-name">
+      <div class="form-group"><label class="form-label" for="inp-title">Название</label><input class="form-input" id="inp-title" placeholder="Название песни" autocomplete="off"></div>
+      <div class="form-group"><label class="form-label" for="inp-artist">Исполнитель</label><input class="form-input" id="inp-artist" placeholder="Можно не указывать" autocomplete="off"></div>
     </div>
-    <div class="form-group"><label class="form-label" for="inp-title">Название</label><input class="form-input" id="inp-title" placeholder="Название песни"></div>
+    <label class="form-label" for="inp-lyrics">Текст с аккордами</label>
+    <div class="form-tools" id="form-tools">
+      <div class="tool-row" id="form-parts" role="group" aria-label="Вставить часть песни"></div>
+      <div class="tool-row" id="form-chords" role="group" aria-label="Вставить аккорд"></div>
+    </div>
+    <div class="form-group">
+      <textarea class="form-textarea" id="inp-lyrics" rows="10" placeholder="[Куплет 1]&#10;[Am]Слова первой строки&#10;[F]Вторая [C]строка [G]песни&#10;&#10;[Припев]&#10;[C]Строка припева [G]"></textarea>
+      <details class="format-help"><summary class="form-label">Как записывать</summary>
+        <div class="format-hint">Аккорд ставится в скобках перед словом: <strong>[Am]Слова [F]песни</strong>, или строкой над словами. Кнопки сверху вставят часть или аккорд там, где стоит курсор. Повтор строки: <strong>[Am] [F] x4</strong>. Песня без слов? Пишите просто <strong>Am F C G x4</strong>.</div></details>
+    </div>
     <div class="form-row">
-      <div class="form-group"><label class="form-label" for="inp-artist">Исполнитель</label><input class="form-input" id="inp-artist" placeholder="Автор"></div>
       <div class="form-group"><label class="form-label" for="inp-key">Тональность</label>
         <select class="form-select" id="inp-key">
           <optgroup label="Мажор">
@@ -156,6 +166,10 @@
           </optgroup>
         </select>
       </div>
+      <div class="form-group"><label class="form-label" for="inp-bpm">BPM</label>
+        <div class="input-with-btn"><input class="form-input" id="inp-bpm" type="number" inputmode="numeric" min="30" max="300" placeholder="120">
+        <button type="button" id="bpm-tap-btn" class="ctrl-btn" title="Стучите в ритм песни">Tap</button></div>
+      </div>
     </div>
     <div class="form-group"><label class="form-label">Теги</label>
       <div class="chips" id="tag-chips">
@@ -165,11 +179,6 @@
       </div>
     </div>
     <div class="form-group">
-      <label class="form-label" for="inp-lyrics">Текст с аккордами</label>
-      <textarea class="form-textarea" id="inp-lyrics" rows="10" placeholder="[Куплет 1]&#10;[Am]Слова первой строки&#10;[F]Вторая [C]строка [G]песни&#10;&#10;[Припев]&#10;[C]Строка припева [G]"></textarea>
-      <div class="format-hint">Строки вида <strong>[Куплет]</strong> или <strong>Припев:</strong> становятся заголовками блоков. Песня без слов? Пишите просто аккорды строками: <strong>Am F C G x4</strong> — скобки не нужны.</div>
-    </div>
-    <div class="form-group">
       <details id="chords-only-details">
         <summary class="form-label" style="cursor:pointer">Режим «Только аккорды» (необязательно)</summary>
         <textarea class="form-textarea" id="inp-chords-only" rows="6" style="margin-top:8px" placeholder="[Куплет 1]&#10;Am F C G ×4&#10;&#10;[Припев]&#10;(F C | G Am) ×2&#10;Dm G"></textarea>
@@ -177,15 +186,8 @@
       </details>
     </div>
     <input type="hidden" id="edit-song-id">
-    <div class="form-group">
-      <label class="form-label" for="inp-bpm">BPM</label>
-      <div style="display:flex;gap:8px">
-        <input class="form-input" id="inp-bpm" type="number" inputmode="numeric" min="30" max="300" placeholder="120" style="flex:1">
-        <button type="button" id="bpm-tap-btn" class="ctrl-btn" style="flex-shrink:0;height:44px;padding:0 14px">Tap</button>
-      </div>
-    </div>
-    <button class="btn-primary" id="save-song-btn">Сохранить</button>
     <button class="btn-danger" id="delete-song-btn" style="display:none">Удалить песню</button>
+    <div class="drawer-foot"><button class="btn-primary" id="save-song-btn">Сохранить</button></div>
   </div>
 </div>
 
@@ -193,7 +195,7 @@
 <div class="overlay" id="overlay-add-setlist" role="dialog" aria-modal="true">
   <div class="drawer">
     <div class="drawer-handle"></div>
-    <div class="drawer-header"><div class="drawer-title">Новый сет-лист</div><button class="drawer-close" data-close="overlay-add-setlist" aria-label="Закрыть">✕</button></div>
+    <div class="drawer-header"><div class="drawer-title">Новый сет-лист</div><button class="drawer-close" data-close="overlay-add-setlist" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button></div>
     <div class="form-group"><label class="form-label" for="inp-setlist-name">Название</label><input class="form-input" id="inp-setlist-name" placeholder="Воскресное служение"></div>
     <div class="form-group"><label class="form-label" for="inp-setlist-date">Дата</label><input class="form-input" type="date" id="inp-setlist-date"></div>
     <button class="btn-primary" id="save-setlist-btn">Создать</button>
@@ -204,21 +206,21 @@
 <div class="overlay" id="overlay-edit-setlist" role="dialog" aria-modal="true">
   <div class="drawer">
     <div class="drawer-handle"></div>
-    <div class="drawer-header"><div class="drawer-title">✏️ Сет-лист</div><button class="drawer-close" data-close="overlay-edit-setlist" aria-label="Закрыть">✕</button></div>
+    <div class="drawer-header"><div class="drawer-title">Изменить сет-лист</div><button class="drawer-close" data-close="overlay-edit-setlist" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button></div>
     <div class="form-group"><label class="form-label" for="edit-sl-name">Название</label><input class="form-input" id="edit-sl-name"></div>
     <div class="form-group"><label class="form-label" for="edit-sl-date">Дата</label><input class="form-input" id="edit-sl-date" type="date"></div>
     <input type="hidden" id="edit-sl-id">
     <button class="btn-primary" id="save-sl-btn">Сохранить</button>
-    <button class="btn-danger" id="delete-sl-btn">🗑 Удалить сет-лист</button>
+    <button class="btn-danger" id="delete-sl-btn">Удалить сет-лист</button>
   </div>
 </div>
 
 <div class="overlay" id="overlay-pick-setlist"><div class="drawer"><div class="drawer-handle"></div>
-  <div class="drawer-header"><div class="drawer-title">Добавить в сет-лист</div><button class="drawer-close" data-close="overlay-pick-setlist" aria-label="Закрыть">✕</button></div>
+  <div class="drawer-header"><div class="drawer-title">Добавить в сет-лист</div><button class="drawer-close" data-close="overlay-pick-setlist" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button></div>
   <div id="pick-setlist-list"></div></div></div>
 
 <div class="overlay" id="overlay-singer-picker"><div class="drawer"><div class="drawer-handle"></div>
-  <div class="drawer-header"><div class="drawer-title">🎤 Выбрать солиста</div><button class="drawer-close" data-close="overlay-singer-picker" aria-label="Закрыть">✕</button></div>
+  <div class="drawer-header"><div class="drawer-title">Выбрать солиста</div><button class="drawer-close" data-close="overlay-singer-picker" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button></div>
   <div id="singer-picker-list"></div>
   <div class="form-group" style="margin-top:10px"><label class="form-label" for="inp-new-singer">Новый солист</label>
     <div style="display:flex;gap:8px"><input class="form-input" id="inp-new-singer" placeholder="Имя" style="flex:1">
@@ -227,19 +229,14 @@
 
 <!-- IMPORT -->
 <div class="overlay" id="overlay-import"><div class="drawer"><div class="drawer-handle"></div>
-  <div class="drawer-header"><div class="drawer-title">Импорт / Экспорт</div><button class="drawer-close" data-close="overlay-import" aria-label="Закрыть">✕</button></div>
+  <div class="drawer-header"><div class="drawer-title">Импорт и копия</div><button class="drawer-close" data-close="overlay-import" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button></div>
   <div class="import-tabs">
-    <button class="import-tab active" data-tab="manual">Вручную</button>
-    <button class="import-tab" data-tab="bot">Из бота 🤖</button>
-    <button class="import-tab" data-tab="json">JSON</button>
-    <button class="import-tab" data-tab="text">AI текст</button>
-    <button class="import-tab" data-tab="export">Экспорт</button>
+    <button class="import-tab active" data-tab="bot">Из бота</button>
+    <button class="import-tab" data-tab="text">Фото → AI</button>
+    <button class="import-tab" data-tab="json">Файл</button>
+    <button class="import-tab" data-tab="export">Копия</button>
   </div>
-  <div class="import-panel active" id="itab-manual">
-    <div class="hint-box"><strong>Ручной ввод:</strong> название, текст с аккордами и остальные поля.</div>
-    <button class="btn-primary" id="open-manual-add-btn">✏️ Открыть форму</button>
-  </div>
-  <div class="import-panel" id="itab-bot">
+  <div class="import-panel active" id="itab-bot">
     <div class="hint-box"><strong>Как:</strong> скопируйте сообщение бота-парсера целиком и вставьте сюда.</div>
     <div class="form-group"><label class="form-label" for="inp-bot-paste">Текст из бота</label>
       <textarea class="form-textarea" id="inp-bot-paste" rows="8" placeholder="🎵 Название&#10;👤 Исполнитель&#10;🥁 BPM: 67&#10;&#10;1 куплет:&#10;F# C#m E H&#10;Слова..."></textarea></div>
@@ -247,7 +244,7 @@
       <div id="bot-preview-content" style="background:var(--glass-bg);border:1px solid var(--glass-border);border-radius:12px;padding:12px;font-size:12px;font-family:'SF Mono','Fira Code',monospace;white-space:pre-wrap;max-height:180px;overflow-y:auto;color:var(--accent2);line-height:1.7"></div></div>
     <div style="display:flex;gap:8px">
       <button class="btn-primary" id="parse-bot-preview-btn" style="background:var(--glass-bg);border:1px solid var(--glass-border);color:var(--primary);flex:0 0 auto;width:auto;padding:13px 18px;box-shadow:none">👁</button>
-      <button class="btn-primary" id="parse-bot-btn">✅ Разобрать и добавить</button>
+      <button class="btn-primary" id="parse-bot-btn">Разобрать и добавить</button>
     </div>
   </div>
   <div class="import-panel" id="itab-json">
@@ -262,7 +259,7 @@
   </div>
   <div class="import-panel" id="itab-text">
     <div class="hint-box"><strong>Как:</strong> 1. Откройте Claude / ChatGPT / Gemini. 2. Отправьте фото или PDF с аккордами. 3. Вставьте промт:
-      <button class="ctrl-btn" id="copy-prompt-btn" style="margin-top:8px;width:100%;justify-content:center">📋 Скопировать промт</button>
+      <button class="ctrl-btn" id="copy-prompt-btn" style="margin-top:8px;width:100%;justify-content:center">Скопировать промт</button>
       <details style="margin-top:8px"><summary style="cursor:pointer;color:var(--muted);font-size:12px">Показать промт</summary>
         <div id="ai-prompt-text" style="font-family:monospace;font-size:11px;background:var(--bg);border-radius:8px;padding:8px;margin-top:6px;color:var(--accent2);line-height:1.6;white-space:pre-wrap;word-break:break-word"></div></details>
     </div>
@@ -273,13 +270,13 @@
   <div class="import-panel" id="itab-export">
     <div class="hint-box">Резервная копия всех песен и сет-листов.</div>
     <div class="storage-info" id="storage-info"></div>
-    <button class="btn-primary" id="export-json-btn">💾 Скачать backup.json</button>
+    <button class="btn-primary" id="export-json-btn">Скачать копию</button>
   </div>
 </div></div>
 
 <!-- CHORDS-ONLY: текстовый редактор блока -->
 <div class="overlay" id="overlay-ce-text"><div class="drawer"><div class="drawer-handle"></div>
-  <div class="drawer-header"><div class="drawer-title" id="ce-text-title">Квадраты текстом</div><button class="drawer-close" data-close="overlay-ce-text" aria-label="Закрыть">✕</button></div>
+  <div class="drawer-header"><div class="drawer-title" id="ce-text-title">Квадраты текстом</div><button class="drawer-close" data-close="overlay-ce-text" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button></div>
   <div class="hint-box"><strong>Am F C G ×4</strong> — строка 4 раза · <strong>(Am F | C G) ×2</strong> — квадрат из двух строк · каждая строка — отдельный квадрат.</div>
   <textarea class="form-textarea" id="ce-text-input" rows="8" spellcheck="false" autocapitalize="off"></textarea>
   <div class="ce-preview" id="ce-text-preview"></div>
@@ -287,20 +284,20 @@
 </div></div>
 
 <div class="overlay" id="overlay-sync-keys"><div class="drawer" style="max-height:85dvh"><div class="drawer-handle"></div>
-  <div class="drawer-header"><div class="drawer-title" id="sync-drawer-title">📡 Тональности</div><button class="drawer-close" data-close="overlay-sync-keys" aria-label="Закрыть">✕</button></div>
+  <div class="drawer-header"><div class="drawer-title" id="sync-drawer-title">Тональности команды</div><button class="drawer-close" data-close="overlay-sync-keys" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button></div>
   <div id="sync-drawer-body"></div><div style="display:flex;gap:8px;margin-top:12px" id="sync-drawer-btns"></div>
 </div></div>
 
 <div class="overlay" id="overlay-song-picker"><div class="drawer" style="max-height:85dvh"><div class="drawer-handle"></div>
-  <div class="drawer-header"><div class="drawer-title">Выберите песни</div><button class="drawer-close" data-close="overlay-song-picker" aria-label="Закрыть">✕</button></div>
-  <input class="form-input" id="picker-search" placeholder="🔍 Поиск..." style="margin-bottom:10px">
+  <div class="drawer-header"><div class="drawer-title">Выберите песни</div><button class="drawer-close" data-close="overlay-song-picker" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button></div>
+  <input class="form-input" id="picker-search" placeholder="Название, автор или строка" style="margin-bottom:10px">
   <div id="picker-song-list" style="max-height:55dvh;overflow-y:auto"></div>
   <button class="btn-primary" id="picker-confirm" style="margin-top:10px">Добавить выбранные</button>
 </div></div>
 
 <!-- ПОРЯДОК ПЕСНИ -->
 <div class="overlay" id="overlay-arrangement" role="dialog" aria-modal="true" aria-label="Порядок песни"><div class="drawer"><div class="drawer-handle"></div>
-  <div class="drawer-header"><div class="drawer-title">Порядок песни</div><button class="drawer-close" data-close="overlay-arrangement" aria-label="Закрыть"><svg class="ico" style="width:16px;height:16px"><use href="#i-x"/></svg></button></div>
+  <div class="drawer-header"><div class="drawer-title">Порядок песни</div><button class="drawer-close" data-close="overlay-arrangement" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button></div>
   <div class="arr-preview" id="arr-preview"></div>
   <div class="arr-list" id="arr-list"></div>
   <div class="section-header" style="margin-top:0">Добавить часть</div>
@@ -311,15 +308,29 @@
   </div>
 </div></div>
 
+<!-- ТОНАЛЬНОСТЬ -->
+<div class="overlay" id="overlay-key" role="dialog" aria-modal="true" aria-label="Тональность"><div class="drawer"><div class="drawer-handle"></div>
+  <div class="drawer-header"><div class="drawer-title">Тональность</div><button class="drawer-close" data-close="overlay-key" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button></div>
+  <div id="key-body"></div>
+</div></div>
+
+<!-- ТЕКСТ ЧАСТИ ПЕСНИ -->
+<div class="overlay" id="overlay-ie-text" role="dialog" aria-modal="true" aria-label="Текст части"><div class="drawer"><div class="drawer-handle"></div>
+  <div class="drawer-header"><div class="drawer-title" id="ie-text-title">Текст части</div><button class="drawer-close" data-close="overlay-ie-text" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button></div>
+  <div class="form-tools"><div class="tool-row" id="ie-text-chords" role="group" aria-label="Вставить аккорд"></div></div>
+  <textarea class="form-textarea" id="ie-text-input" rows="8" placeholder="[Am]Слова первой строки&#10;[F]Вторая [C]строка"></textarea>
+  <div class="drawer-foot"><button class="btn-primary" id="ie-text-save">Готово</button></div>
+</div></div>
+
 <!-- КОМАНДА -->
 <div class="overlay" id="overlay-team" role="dialog" aria-modal="true" aria-label="Команда"><div class="drawer"><div class="drawer-handle"></div>
-  <div class="drawer-header"><div class="drawer-title" id="team-title">Команда</div><button class="drawer-close" data-close="overlay-team" aria-label="Закрыть"><svg class="ico" style="width:16px;height:16px"><use href="#i-x"/></svg></button></div>
+  <div class="drawer-header"><div class="drawer-title" id="team-title">Команда</div><button class="drawer-close" data-close="overlay-team" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button></div>
   <div id="team-body"><div class="empty" style="padding:20px">Загружаем…</div></div>
 </div></div>
 
 <!-- SETTINGS -->
 <div class="overlay" id="overlay-settings" role="dialog" aria-modal="true"><div class="drawer" style="max-height:85dvh"><div class="drawer-handle"></div>
-  <div class="drawer-header"><div class="drawer-title">Настройки</div><button class="drawer-close" data-close="overlay-settings" aria-label="Закрыть">✕</button></div>
+  <div class="drawer-header"><div class="drawer-title">Настройки</div><button class="drawer-close" data-close="overlay-settings" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button></div>
   <div class="section-header">Размер текста</div>
   <div style="display:flex;align-items:center;gap:12px;margin-bottom:18px">
     <button class="ctrl-btn" id="settings-font-down" style="width:44px;height:44px;font-size:20px;justify-content:center">−</button>
@@ -340,7 +351,7 @@
   </div>
   <div class="section-header">Диезы / бемоли (по умолчанию)</div>
   <div style="display:flex;gap:10px;margin-bottom:18px">
-    <button class="settings-notation-btn ctrl-btn" data-notation="asis" style="flex:1;height:40px;justify-content:center;font-size:12px">Как введено</button>
+    <button class="settings-notation-btn ctrl-btn" data-notation="asis" style="flex:1;height:40px;justify-content:center;font-size:12px">Авто</button>
     <button class="settings-notation-btn ctrl-btn" data-notation="sharp" style="flex:1;height:40px;justify-content:center">♯</button>
     <button class="settings-notation-btn ctrl-btn" data-notation="flat" style="flex:1;height:40px;justify-content:center">♭</button>
   </div>
@@ -372,12 +383,13 @@
     <div id="admin-trash" style="margin-bottom:12px"></div>
   </div>
   <div class="section-header">Инструменты</div>
+  <button class="ctrl-btn" id="settings-import-btn" style="width:100%;height:46px;justify-content:center;margin-bottom:8px">Импорт и резервная копия</button>
   <button class="ctrl-btn" id="settings-tuner-btn" style="width:100%;height:46px;justify-content:center;margin-bottom:18px"><svg class="ico"><use href="#i-mic"/></svg>Тюнер</button>
 </div></div>
 
 <!-- TUNER -->
 <div class="overlay" id="overlay-tuner" role="dialog" aria-modal="true"><div class="drawer" style="padding-bottom:32px"><div class="drawer-handle"></div>
-  <div class="drawer-header"><div class="drawer-title">🎸 Тюнер</div><button class="drawer-close" id="tuner-close" aria-label="Закрыть">✕</button></div>
+  <div class="drawer-header"><div class="drawer-title">Тюнер</div><button class="drawer-close" id="tuner-close" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button></div>
   <div style="text-align:center;padding:8px 0 16px">
     <div id="tuner-note" style="font-size:72px;font-weight:900;color:var(--primary);line-height:1;min-height:80px">–</div>
     <div id="tuner-freq" style="font-size:13px;color:var(--muted);margin-top:4px;font-weight:600">– Hz</div>
@@ -387,7 +399,7 @@
     <div id="tuner-cents" style="position:absolute;bottom:6px;left:50%;transform:translateX(-50%);font-size:13px;font-weight:800;color:var(--text)">0 ¢</div>
   </div>
   <div id="tuner-strings" style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap;margin-bottom:16px"></div>
-  <div id="tuner-status" style="text-align:center;font-size:12px;color:var(--muted);margin-bottom:12px">🎙 Слушаю...</div>
+  <div id="tuner-status" style="text-align:center;font-size:12px;color:var(--muted);margin-bottom:12px">Слушаю…</div>
   <button id="tuner-mode-btn" class="ctrl-btn" style="width:100%;height:44px;justify-content:center">E-A-D-G-B-e</button>
 </div></div>
 
@@ -396,7 +408,7 @@
   <div class="onboarding-dots"><div class="onboarding-dot active" id="ob-dot-0"></div><div class="onboarding-dot" id="ob-dot-1"></div><div class="onboarding-dot" id="ob-dot-2"></div></div>
   <div class="onboarding-step active" id="ob-step-0">
     <div class="onboarding-icon">🎵</div><div class="onboarding-title">Как добавить песню</div>
-    <div class="onboarding-desc">Кнопка <strong>＋</strong> внизу справа: вручную, из бота, JSON-бэкап, ответ AI или экспорт.</div>
+    <div class="onboarding-desc">Кнопка <strong>＋</strong> внизу справа сразу открывает новую песню. Песня из бота, фото или файла — кнопка «Импорт» там же.</div>
     <button class="onboarding-next" data-ob-next>Далее →</button>
   </div>
   <div class="onboarding-step" id="ob-step-1">
@@ -406,7 +418,7 @@
   </div>
   <div class="onboarding-step" id="ob-step-2">
     <div class="onboarding-icon">✏️</div><div class="onboarding-title">Редактирование</div>
-    <div class="onboarding-desc">✏️ в песне: тап по аккорду — заменить (есть палитра аккордов тональности), удержание — перетащить, ◀ ▶ — сдвинуть, <strong>− ×N +</strong> — повторы квадрата, ↶ — шаг назад. Не забудьте <strong>Сохранить</strong>.</div>
+    <div class="onboarding-desc">Карандаш в песне: нажмите на аккорд — замените его, на строку — исправьте слова. «Текст» правит часть целиком, <strong>↶</strong> отменяет шаг. Для сцены есть <strong>режим выступления</strong> — кнопка с рамкой рядом с карандашом.</div>
     <button class="onboarding-next" data-ob-next>Начать 🚀</button>
   </div>
 </div></div>
