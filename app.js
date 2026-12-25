@@ -1104,17 +1104,18 @@ function scheduleFit() {
 }
 if (document.fonts && document.fonts.ready) document.fonts.ready.then(scheduleFit).catch(() => {});
 
-function partWeight(a) { return a.squares.length ? Math.max(1, CE.expandSquares(a.squares).length) : 3; }
-// Карта песни: полоса, где ширина части = число тактов × повторы
-function songMapHtml(items, analysis, editable, custom, withChart) {
+// Верх режима «Аккорды»: вид и порядок. Сами части — в ленте под шапкой, как в «Оба» (partStripHtml)
+function songMapHtml(items, custom, withChart) {
   if (!items.length) return '';
-  const seg = items.map(it => { const a = analysis[it.bi]; return { w: partWeight(a) * it.repeat, c: getBlockColor(a.label, it.bi), label: (a.label || (it.bi === 0 ? 'Начало' : '—')) + (it.repeat > 1 ? ' ×' + it.repeat : '') }; });
-  return `<div class="cs-map">
-    ${editable ? `<div class="cs-map-head"><span class="cs-map-title">Порядок${custom ? ' <span class="cs-custom">свой</span>' : ''}</span>
+  return `<div class="cs-map"><div class="cs-map-head"><span class="cs-map-title">Порядок${custom ? ' <span class="cs-custom">свой</span>' : ''}</span>
       ${withChart ? `<div class="cs-view-seg" role="group" aria-label="Вид"><button data-chart="full">Подробно</button><button data-chart="short">Кратко</button></div>` : ''}
-      <button class="cs-map-edit" data-arr-edit aria-label="Изменить порядок песни"><svg class="ico"><use href="#i-edit"/></svg>Изменить</button></div>` : ''}
-    <div class="cs-map-bar">${seg.map((x, i) => `<i data-goto-item="${i}" style="flex:${x.w};--c:${x.c}" title="${escapeHtml(x.label)}"></i>`).join('')}</div>
-    <div class="cs-map-labels">${seg.map((x, i) => `<span data-goto-item="${i}" style="flex:${x.w}">${escapeHtml(x.label)}</span>`).join('')}</div></div>`;
+      <button class="cs-map-edit" data-arr-edit aria-label="Изменить порядок песни"><svg class="ico"><use href="#i-edit"/></svg>Изменить</button></div></div>`;
+}
+// Аккорды свёрнутой части мелко в строку: повтор припева не заставляет листать наверх
+function peekHtml(squares, map) {
+  const m = map || (c => c);
+  const row = r => r.chords.map(c => CE.chordHtml(m(c))).join(' ') + (r.repeat > 1 ? ' <i>×' + r.repeat + '</i>' : '');
+  return squares.map(sq => `<span>${sq.rows.length > 1 && sq.repeat > 1 ? '(' : ''}${sq.rows.map(row).join(' <i>|</i> ')}${sq.rows.length > 1 && sq.repeat > 1 ? ')' : ''}${sq.repeat > 1 ? ` <i>×${sq.repeat}</i>` : ''}</span>`).join('');
 }
 // Режим «Аккорды» идёт по ПОРЯДКУ ПЕСНИ (song.arrangement, по умолчанию — как в тексте).
 // Часть, которая уже звучала выше с теми же аккордами, свёрнута и помечена «как …».
@@ -1146,17 +1147,18 @@ function renderChordsOnly(song, blocks, transpose, notation, kv) {
     if (!isRepeat) shown.set(a.sig, a.label || 'выше');
     const nth = seenRef[it.bi] = (seenRef[it.bi] || 0) + 1;
     const ck = 'a:' + keys[it.bi] + ':' + nth, collapsed = isCollapsed(song.id, ck, isRepeat, 'a' + i);
-    const note = isRepeat ? `<span class="cs-repeat-note">как ${escapeHtml(firstLabel)}</span>` : '';
+    const note = isRepeat ? `<span class="cs-repeat-note">как ${escapeHtml(firstLabel === a.label ? 'выше' : firstLabel)}</span>` : '';
     const times = it.repeat > 1 ? `<span class="cs-times-badge">×${it.repeat}</span>` : '';
     const manual = a.manual ? '<span class="cs-manual-dot" title="Ручная раскладка">свои квадраты</span>' : '';
     const label = `<span class="chords-only-label">${escapeHtml(a.label || (a.bi === 0 ? 'Начало' : 'Без метки'))}</span>${kv.keyNote ? kv.keyNote(it.bi) : ''}`;
     return `<div class="chords-only-block${isRepeat ? ' is-repeat' : ''}${collapsed ? ' block-collapsed' : ''}" id="co-item-${i}" data-orig-bi="${it.bi}" style="--block-color:${color}">
       <div class="chords-only-header">${label}${times}${note}${manual}${collapseBtn(ck, collapsed)}</div>
+      <div class="cs-peek">${peekHtml(a.squares, kv.map ? kv.map(it.bi) : null)}</div>
       <div class="chords-only-rows-wrap">${CE.squaresToHtml(a.squares, { letters, colors, map: kv.map ? kv.map(it.bi) : null })}</div></div>`;
   }).join('');
   // Нет краткой схемы (меньше двух разных квадратов) — подробный вид показываем всегда,
   // даже если раньше был выбран «Кратко»: иначе экран оставался пустым
-  return songMapHtml(items, analysis, true, custom, !!chartHtml) + chartHtml + `<div class="cs-detail${chartHtml ? '' : ' cs-detail-only'}">${body}</div>`;
+  return songMapHtml(items, custom, !!chartHtml) + chartHtml + `<div class="cs-detail${chartHtml ? '' : ' cs-detail-only'}">${body}</div>`;
 }
 // Краткий вид: все разные квадраты (A, B, C…) и форма песни буквами — всё на одном экране
 function renderChart(chart, map) {
@@ -1573,6 +1575,8 @@ function renderSongView(song, animDir, keepScroll) {
   const strip = $('part-strip');
   if (strip) strip.addEventListener('click', e => {
     if (e.target.closest('[data-fold-all]')) { foldAll(); return; }
+    const it = e.target.closest('[data-goto-item]');
+    if (it) { goToItem(song.id, it.dataset.gotoItem); return; }
     const b = e.target.closest('[data-goto-b]');
     if (b) goToBlock(song.id, document.querySelector(`#song-content-inner .song-card-block[data-b="${b.dataset.gotoB}"]`));
   });
@@ -1591,13 +1595,24 @@ function renderSongView(song, animDir, keepScroll) {
   _svLastScrollY = window.scrollY || 0;
 }
 
-// Быстрый переход к части песни (в режиме «Аккорды» для этого есть карта песни)
+// Быстрый переход к части песни. «Слова» и «Оба» — части по тексту, «Аккорды» — по порядку игры (с ×N)
 function partStripHtml(song) {
   const blocks = parseSong(song.lyrics, 0);
-  const parts = blocks.map((b, i) => ({ i, label: b.label, c: getBlockColor(b.label, i) })).filter(p => p.label);
-  if (parts.length < 3) return '';
-  return `<div class="part-strip" id="part-strip"><div class="part-strip-scroll">${parts.map(p => `<button data-goto-b="${p.i}" style="--c:${p.c}">${escapeHtml(p.label)}</button>`).join('')}</div>
+  const btn = (attr, bi, label) => `<button ${attr} style="--c:${getBlockColor(blocks[bi].label, bi)}">${escapeHtml(label)}</button>`;
+  const text = blocks.map((b, i) => b.label ? btn(`data-goto-b="${i}"`, i, b.label) : '').filter(Boolean);
+  const an = CE.analyzeSong(blocks, song.chordsOnlyLayout, 0);
+  const play = CE.resolveArrangement(song.arrangement, blocks, an).map((it, i) => {
+    const label = blocks[it.bi] && (blocks[it.bi].label || (it.bi === 0 && an[it.bi].sig ? 'Начало' : ''));
+    return label ? btn(`data-goto-item="${i}"`, it.bi, label + (it.repeat > 1 ? ' ×' + it.repeat : '')) : '';
+  }).filter(Boolean);
+  if (text.length < 3 && play.length < 2) return '';
+  const row = (cls, list) => `<div class="part-strip-scroll ${cls}">${list.join('')}</div>`;
+  return `<div class="part-strip${text.length < 3 ? ' no-text' : ''}${play.length < 2 ? ' no-play' : ''}" id="part-strip">${row('strip-text', text)}${row('strip-play', play)}
     <button class="part-fold" data-fold-all aria-label="Свернуть или развернуть все части" title="Свернуть или развернуть все части"><svg class="ico"><use href="#i-fold"/></svg></button></div>`;
+}
+function goToItem(songId, i) {
+  if (getChartView(songId) === 'short') setChartView('full', false); // переход к части — подробно, выбор песни не меняем
+  goToBlock(songId, $('co-item-' + i));
 }
 function nextInSetlist() {
   if (!setlistContext) return null;
@@ -1757,8 +1772,7 @@ function initSongContentClicks(song) {
     if (cv) { setChartView(cv.dataset.chart); return; }
     const chip = e.target.closest('[data-goto-item]');
     if (chip) {
-      if (getChartView(song.id) === 'short') setChartView('full', false); // переход к части — подробно, выбор песни не меняем
-      goToBlock(song.id, $('co-item-' + chip.dataset.gotoItem));
+      goToItem(song.id, chip.dataset.gotoItem);
       return;
     }
     // выступление: тап по тексту листает (верх экрана — назад, остальное — вперёд)
@@ -3435,7 +3449,7 @@ function _ieApplyLineSquares(b, squares) {
     if (!outs.length) { if (l.lyric && !_isRepMarker(l.lyric)) lines.push({ ...l, chords: [] }); return; }
     if (outs.length === 1 && outs[0].rep === origRep) { lines.push({ ...l, chords: outs[0].chords.slice() }); return; }
     // повтор строки развёрнут (правили не все повторы) — строка становится несколькими
-    outs.forEach(o => { for (let k = 0; k < o.rep; k++) lines.push({ ...l, chords: o.chords.slice(), lyric: _isRepMarker(l.lyric) ? '' : l.lyric }); });
+    outs.forEach(o => { for (let k = 0; k < o.rep; k++) lines.push({ ...l, chords: o.chords.slice(), lyric: _isRepMarker(l.lyric) ? '' : l.lyric.replace(CE.TAIL_REPEAT_RE, '') }); });
   });
   const fresh = byRef.get(undefined) || [];
   fresh.reverse().forEach(o => lines.unshift({ chords: o.chords.slice(), lyric: o.rep > 1 ? 'x' + o.rep : '', raw: null }));
@@ -3489,6 +3503,9 @@ function startInlineEdit(song) {
   _ceOrig = CE.resolveLayout(song.chordsOnlyLayout, parseSong(song.lyrics, 0));
   _ceLayout = {}; _ceReset = new Set(); _ieHistory = [];
   CE.blockKeys(_ieBlocks).forEach((k, i) => { _ieBlocks[i].sk = k; }); // ключ части на начало правки: по нему она узнаётся после перестановки
+  // части с одинаковыми аккордами (Куплет 1 = Куплет 2): после правки одной предложим то же в остальных
+  const sigs = _ieBlocks.map((b, i) => { const q = _ceGetSquares(i); return q.length ? CE.genericLabel(b.label) + '|' + JSON.stringify(q) : ''; });
+  sigs.forEach((g, i) => { if (g && sigs.indexOf(g) !== sigs.lastIndexOf(g)) _ieBlocks[i].tw = g; });
   _ieInitialSnap = _ieSnapshot();
   guardClosing(true);
   document.body.classList.add('inline-editing');
@@ -3568,7 +3585,7 @@ function _ieRedraw() {
   const inner = $('song-content-inner');
   if (!inner || !_inlineEditActive) return;
   const chordsMode = _ieMode() === 'chords';
-  $('inline-edit-label').textContent = chordsMode ? 'Тап по аккорду — заменить' : 'Нажмите на аккорд или строку';
+  $('inline-edit-label').textContent = chordsMode ? 'Нажмите — заменить, удерживайте — перенести' : 'Нажмите на аккорд или строку';
   $('inline-edit-undo').disabled = !_ieHistory.length;
   $('inline-edit-save').classList.toggle('is-dirty', _ieIsDirty()); // есть несохранённое — кнопка яркая
   inner.innerHTML = (chordsMode ? _ceRenderEditor() : _ieRenderMixedEditor()) + '<button class="ie-add-block-btn" data-act="add-block">＋ Добавить часть</button>';
@@ -3600,6 +3617,8 @@ function _ceIsManual(bi) {
   // старая раскладка, после подстановки аккордов из текста совпавшая с авто, — уже не ручная
   return JSON.stringify(CE.normalizeSquares(_ceGetSquares(bi))) !== JSON.stringify(CE.normalizeSquares(_ceAutoSquares(bi)));
 }
+// Для пометки на экране: раскладка действительно не такая, как получается из текста
+const _ceDiffers = bi => _ceIsManual(bi) && JSON.stringify(CE.normalizeSquares(_ceGetSquares(bi))) !== JSON.stringify(CE.normalizeSquares(_ceAutoSquares(bi)));
 function _ceGetSquares(bi) {
   if (_ceLayout[bi]) return _ceLayout[bi];
   // аккорды — из текста; ручная раскладка задаёт только повторы и строки
@@ -3615,10 +3634,33 @@ function _ceMutate(bi, fn, sync) {
     if (sync) _syncLayoutToLines(bi, before, after);
   });
 }
+// Одинаковые вначале части, которые теперь отличаются от этой
+function _ceTwins(bi) {
+  const b = _ieBlocks[bi]; if (!b || !b.tw) return [];
+  const now = JSON.stringify(_ceGetSquares(bi));
+  if (now === '[]' || b.tw.endsWith('|' + now)) return []; // эту часть не меняли
+  return _ieBlocks.map((x, i) => i).filter(i => i !== bi && _ieBlocks[i].tw === b.tw && JSON.stringify(_ceGetSquares(i)) !== now);
+}
+function _ceApplyToTwins(bi) {
+  const list = _ceTwins(bi), sq = CE.normalizeSquares(_ceGetSquares(bi)); if (!list.length) return;
+  _ieCommit(() => list.forEach(i => {
+    const before = _ceGetSquares(i);
+    _ceLayout[i] = JSON.parse(JSON.stringify(sq)); _ceReset.delete(i);
+    _syncLayoutToLines(i, before, sq);
+  }));
+  showToast('Изменено и там: ' + list.map(i => _ieBlocks[i].label).join(', '));
+}
+// Часть без своих аккордов играется как такая же выше (так же её показывает просмотр)
+function _ceInherit(bi) {
+  const b = _ieBlocks[bi]; if (!b || !b.label) return -1;
+  const g = CE.genericLabel(b.label);
+  for (let i = bi - 1; i >= 0; i--) if (CE.genericLabel(_ieBlocks[i].label) === g && _ceGetSquares(i).length) return i;
+  return -1;
+}
 function _ceRenderEditor() {
   return _ieBlocks.map((b, bi) => {
     const squares = _ceGetSquares(bi);
-    const manual = _ceIsManual(bi);
+    const manual = _ceDiffers(bi);
     const color = getBlockColor(b.label, bi);
     const sqHtml = squares.map((sq, si) => {
       const multi = sq.rows.length > 1;
@@ -3626,25 +3668,24 @@ function _ceRenderEditor() {
           ${r.chords.map((c, ci) => `<span class="chord-badge" data-bi="${bi}" data-si="${si}" data-ri="${ri}" data-ci="${ci}">${escapeHtml(c)}</span>`).join('')}
           <button class="ce-add-chord" data-act="add-chord" aria-label="Добавить аккорд">＋</button>
           ${multi ? `<button class="ce-row-rep" data-act="row-rep" title="Повтор строки">×${r.repeat}</button>` : ''}
-          <button class="ce-row-menu" data-act="row-menu" aria-label="Действия со строкой">⋯</button></div>`).join('');
+          ${multi ? '<button class="ce-row-menu" data-act="row-menu" aria-label="Действия со строкой">⋯</button>' : ''}</div>`).join('');
       return `<div class="ce-square" data-bi="${bi}" data-si="${si}">
-        <div class="ce-sq-head"><span class="ce-sq-title">Квадрат ${si + 1}</span>
+        <div class="ce-sq-head"><span class="ce-sq-title">${squares.length > 1 ? 'Квадрат ' + (si + 1) : 'Квадрат'}</span>
           <div class="ce-stepper"><button data-act="sq-dec" aria-label="Меньше повторов">−</button><span>×${sq.repeat}</span><button data-act="sq-inc" aria-label="Больше повторов">+</button></div>
           <button class="ce-row-menu" data-act="sq-menu" aria-label="Действия с квадратом">⋯</button></div>
-        ${rows}
-        <div class="ce-sq-foot"><button data-act="add-row">＋ строка</button></div></div>`;
+        ${rows}</div>`;
     }).join('');
+    const src = squares.length ? -1 : _ceInherit(bi), twins = _ceTwins(bi);
     return `<div class="ce-block" data-bi="${bi}" style="--block-color:${color}">
       <div class="ce-head"><span class="ce-label" data-act="rename" data-bi="${bi}">${escapeHtml(b.label || 'Без метки')}</span>
-        <span class="ce-mode ${manual ? 'manual' : ''}">${manual ? 'ручная' : 'авто'}</span>
+        ${b.repeat > 1 ? `<span class="block-repeat-badge">×${b.repeat}</span>` : ''}${manual ? '<span class="ce-mode manual">свои квадраты</span>' : ''}
         <div class="ce-tools">
           <button class="ce-tool" data-act="text" title="Редактировать текстом">Текст</button>
-          <button class="ce-tool" data-act="recompress" title="Найти повторы в том, что набрано">Сжать</button>
-          ${manual ? '<button class="ce-tool" data-act="reset" title="Вернуть авто-анализ">Авто</button>' : ''}
           <button class="ce-tool ce-tool-more" data-act="block-menu" aria-label="Действия с частью"><svg class="ico"><use href="#i-more"/></svg></button>
         </div></div>
-      ${sqHtml || '<div class="ce-preview">В блоке нет аккордов</div>'}
-      <button class="ce-add-square" data-act="add-square">＋ Квадрат</button></div>`;
+      ${sqHtml || `<div class="ce-empty">${src >= 0 ? `Играется как «${escapeHtml(_ieBlocks[src].label)}» выше` : 'Пока без аккордов'}</div>`}
+      ${twins.length ? `<button class="ce-twins" data-act="twins">Сделать так же: ${escapeHtml(twins.length > 2 ? 'ещё ' + twins.length + ' таких же' : twins.map(i => _ieBlocks[i].label).join(', '))}</button>` : ''}
+      <div class="ce-sq-foot">${src >= 0 ? '<button data-act="own">Изменить только здесь</button>' : ''}<button class="ce-add-square" data-act="add-square">＋ Квадрат</button></div></div>`;
   }).join('');
 }
 
@@ -3665,21 +3706,12 @@ $('song-content-inner').addEventListener('click', e => {
     case 'block-menu': return _ieBlockMenu(bi, actEl);
     case 'rename': return _ieRename(bi);
     case 'text': return _ceOpenText(bi);
-    case 'recompress': return _ceMutate(bi, sq => CE.ops.recompress(sq));
-    case 'reset': return showConfirm({ title: 'Вернуть авто-квадраты?', msg: 'Ручная раскладка этого блока будет удалена.', okLabel: 'Вернуть', onOk: () => _ieCommit(() => { delete _ceLayout[bi]; _ceReset.add(bi); }) });
-    case 'add-square': {
-      const tonic = _ieDisplayKey();
-      _ceMutate(bi, sq => CE.ops.addSquare(sq, null, [tonic]));
-      return _ceOpenPopupAt(bi, _ceGetSquares(bi).length - 1, 0, 0);
-    }
+    case 'twins': return _ceApplyToTwins(bi);
+    case 'own': { const src = _ceInherit(bi); if (src >= 0) _ceMutate(bi, () => JSON.parse(JSON.stringify(_ceGetSquares(src))), true); return; }
+    case 'add-square': return _ceOpenInsert({ bi, kind: 'square' });
     case 'sq-inc': return _ceMutate(bi, sq => CE.ops.setSquareRepeat(sq, si, sq[si].repeat + 1));
     case 'sq-dec': return _ceMutate(bi, sq => CE.ops.setSquareRepeat(sq, si, sq[si].repeat - 1));
-    case 'add-row': { const tonic = _ieDisplayKey(); _ceMutate(bi, sq => CE.ops.addRow(sq, si, [tonic])); const s = _ceGetSquares(bi)[si]; return _ceOpenPopupAt(bi, si, s.rows.length - 1, 0); }
-    case 'add-chord': {
-      const tonic = _ieDisplayKey();
-      _ceMutate(bi, sq => CE.ops.insertChord(sq, { si, ri, ci: null }, tonic), true);
-      return _ceOpenPopupAt(bi, si, ri, _ceGetSquares(bi)[si].rows[ri].chords.length - 1);
-    }
+    case 'add-chord': return _ceOpenInsert({ bi, si, ri, ci: _ceGetSquares(bi)[si].rows[ri].chords.length, kind: 'chord' });
     case 'row-rep': return _ceMutate(bi, sq => CE.ops.setRowRepeat(sq, si, ri, sq[si].rows[ri].repeat >= 4 ? 1 : sq[si].rows[ri].repeat + 1));
     case 'row-menu': return openMenu(actEl, [
       ri > 0 && { label: 'Склеить с предыдущей строкой', onClick: () => _ceMutate(bi, sq => CE.ops.mergeRowUp(sq, si, ri)) },
@@ -3689,6 +3721,7 @@ $('song-content-inner').addEventListener('click', e => {
     case 'sq-menu': {
       const n = _ceGetSquares(bi).length;
       return openMenu(actEl, [
+        { label: 'Добавить строку', onClick: () => _ceOpenInsert({ bi, si, kind: 'row' }) },
         { label: 'Дублировать квадрат', onClick: () => _ceMutate(bi, sq => CE.ops.duplicateSquare(sq, si)) },
         si < n - 1 && { label: 'Объединить со следующим', onClick: () => _ceMutate(bi, sq => CE.ops.mergeSquareDown(sq, si)) },
         { label: 'Удалить квадрат', danger: true, onClick: () => _ceMutate(bi, sq => CE.ops.deleteSquare(sq, si)) },
@@ -3708,6 +3741,14 @@ function showPrompt({ title, value, placeholder, onOk }) {
   inp.addEventListener('keydown', e => { if (e.key === 'Enter') el.querySelector('.confirm-dialog-ok').click(); });
   setTimeout(() => { inp.focus(); inp.select(); }, 50);
 }
+function _ceRecompress(bi) {
+  const now = _ceGetSquares(bi), next = CE.ops.recompress(now);
+  if (JSON.stringify(now) === JSON.stringify(next)) { showToast('Новых повторов нет'); return; }
+  _ceMutate(bi, () => next);
+}
+function _ceAskReset(bi) {
+  showConfirm({ title: 'Вернуть квадраты из текста?', msg: 'Своя раскладка этой части будет удалена, аккорды в тексте не изменятся.', okLabel: 'Вернуть', onOk: () => _ieCommit(() => { delete _ceLayout[bi]; _ceReset.add(bi); }) });
+}
 function _ieRename(bi) {
   const b = _ieBlocks[bi]; if (!b) return;
   showPrompt({ title: 'Название блока', value: b.label, placeholder: 'Куплет 1', onOk: v => {
@@ -3722,9 +3763,11 @@ function _ieAddBlock(anchor) {
   const labels = _ieBlocks.map(b => b.label);
   openMenu(anchor, PART_LABELS.map(l => ({ label: nextPartLabel(l, labels), onClick: () => {
     const bi = _ieBlocks.length, chords = _ieMode() === 'chords';
-    _ieCommit(() => { _ieBlocks.push({ label: nextPartLabel(l, labels), repeat: 1, lines: chords ? [{ chords: [_ieStore(_ieDisplayKey())], lyric: '', raw: null }] : [] }); });
+    _ieCommit(() => { _ieBlocks.push({ label: nextPartLabel(l, labels), repeat: 1, lines: [] }); });
     window.scrollTo(0, document.body.scrollHeight);
-    if (chords) _ceOpenPopupAt(bi, 0, 0, 0); else _ieOpenText(bi); // сразу вводим содержимое
+    if (!chords) _ieOpenText(bi); // сразу вводим содержимое
+    else if (_ceInherit(bi) < 0) _ceOpenInsert({ bi, kind: 'square' });
+    else _ieFlash(bi);
   } })));
 }
 // Перестановка, копия и удаление частей: order — старые номера в новом порядке.
@@ -3750,6 +3793,8 @@ function _ieBlockMenu(bi, anchor) {
   openMenu(anchor, [
     { stepper: 'Повторить часть', value: () => '×' + _ieBlocks[bi].repeat, onStep: d => { const r = Math.max(1, Math.min(16, _ieBlocks[bi].repeat + d)); if (r !== _ieBlocks[bi].repeat) _ieCommit(() => { _ieBlocks[bi].repeat = r; }); } },
     { label: 'Переименовать', onClick: () => _ieRename(bi) },
+    _ieMode() === 'chords' && _ceGetSquares(bi).length && { label: 'Найти повторы (×2, ×4)', onClick: () => _ceRecompress(bi) },
+    _ieMode() === 'chords' && _ceDiffers(bi) && { label: 'Вернуть квадраты из текста', onClick: () => _ceAskReset(bi) },
     _ieBlocks[bi].label && { label: 'Копировать ниже', onClick: () => { _ieReorder([...all.slice(0, bi + 1), bi, ...all.slice(bi + 1)]); _ieFlash(bi + 1); showToast('Копия добавлена ниже'); } },
     bi > 0 && _ieBlocks[bi].label && _ieBlocks[bi - 1].label && { label: 'Переместить выше', onClick: () => swap(bi - 1) },
     bi < n - 1 && _ieBlocks[bi].label && { label: 'Переместить ниже', onClick: () => swap(bi + 1) },
@@ -3840,6 +3885,7 @@ function _ieHidePopups() {
   _iePopupCtx = _ieLineCtx = _cePopupCtx = null;
   if (_popupOutside) { document.removeEventListener('pointerdown', _popupOutside, true); _popupOutside = null; }
   document.querySelectorAll('.chord-badge.ce-selected').forEach(b => b.classList.remove('ce-selected'));
+  if (!_drag) document.querySelectorAll('.ie-insert-cursor').forEach(c => c.remove());
 }
 function _paletteHtml(list) { return list.map(c => `<button type="button" data-chord="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join(''); }
 function _songChordsDisplay() {
@@ -3920,15 +3966,66 @@ function _ceOpenPopup(badge) {
   const chord = sq[p.si] && sq[p.si].rows[p.ri] && sq[p.si].rows[p.ri].chords[p.ci];
   if (chord == null) return;
   _cePopupCtx = p;
+  _ceSheetMode(false);
   badge.classList.add('ce-selected');
   $('ce-input').value = chord;
-  $('ce-palette-key').innerHTML = _paletteHtml(CE.diatonicChords(_ieDisplayKey(), _ieN));
-  const songCh = _songChordsDisplay().filter(c => !CE.diatonicChords(_ieDisplayKey(), _ieN).includes(c));
-  $('ce-palette-song').innerHTML = _paletteHtml(songCh);
-  $('ce-palette-song-label').style.display = songCh.length ? '' : 'none';
+  _cePalettes();
   $('ce-split').disabled = p.ci === 0;
   _placePopup($('ce-popup'), badge);
+  _ceReveal(badge);
   _focusSelect($('ce-input'));
+}
+function _cePalettes() {
+  const key = CE.diatonicChords(_ieDisplayKey(), _ieN);
+  $('ce-palette-key').innerHTML = _paletteHtml(key);
+  const songCh = _songChordsDisplay().filter(c => !key.includes(c));
+  $('ce-palette-song').innerHTML = _paletteHtml(songCh);
+  $('ce-palette-song-label').style.display = songCh.length ? '' : 'none';
+}
+function _ceSheetMode(ins) {
+  $('ce-popup').classList.toggle('is-insert', ins);
+  $('ce-hint').textContent = ins ? 'Нажимайте аккорды подряд' : 'Удерживайте аккорд в квадрате, чтобы перетащить';
+  $('ce-ok').textContent = ins ? 'Готово' : 'OK';
+  $('ce-input').placeholder = ins ? 'Аккорд' : '';
+}
+// Панель снизу не должна закрывать то, что правят
+function _ceReveal(el) {
+  const h = $('ce-popup').offsetHeight, top = window.innerHeight - h, r = el.getBoundingClientRect(); // не по rect: панель ещё выезжает
+  if (h && r.bottom > top - 12) window.scrollBy({ top: r.bottom - top + 24, behavior: 'smooth' });
+}
+// Добавление: ничего не вставляем, пока аккорд не выбран; панель остаётся открытой,
+// и ряд «Am F C G» набирается четырьмя нажатиями.
+// kind: chord — в строку на место ci; row — новая строка квадрата si; square — новый квадрат
+function _ceOpenInsert(p) {
+  _ieHidePopups();
+  const b = _ieBlocks[p.bi]; if (!b) return;
+  // новый квадрат или строка — это раскладка для игры; в слова аккорды пишем, только если их там ещё нет
+  p.ins = true; p.sync = p.kind === 'chord' || !_ieLinesSeq(b).length;
+  _cePopupCtx = p;
+  _ceSheetMode(true); _cePalettes();
+  $('ce-input').value = '';
+  const el = _ceMarkInsert() || $('song-content-inner');
+  _placePopup($('ce-popup'), el); _ceReveal(el);
+  _focusSelect($('ce-input'));
+}
+// Куда встанет следующий аккорд
+function _ceMarkInsert() {
+  document.querySelectorAll('.ie-insert-cursor').forEach(c => c.remove());
+  const p = _cePopupCtx, block = document.querySelector(`#song-content-inner .ce-block[data-bi="${p.bi}"]`); if (!block) return null;
+  if (p.kind !== 'chord') return p.kind === 'row' ? block.querySelector(`.ce-square[data-si="${p.si}"]`) : block.querySelector('.ce-add-square');
+  const row = block.querySelector(`.ce-row[data-si="${p.si}"][data-ri="${p.ri}"]`); if (!row) return null;
+  const cur = document.createElement('span'); cur.className = 'ie-insert-cursor';
+  row.insertBefore(cur, row.querySelector(`.chord-badge[data-ci="${p.ci}"]`) || row.querySelector('.ce-add-chord'));
+  return row;
+}
+function _ceInsertValue(v) {
+  const p = _cePopupCtx;
+  if (p.kind === 'square') { p.si = _ceGetSquares(p.bi).length; _ceMutate(p.bi, sq => CE.ops.addSquare(sq, null, [v]), p.sync); p.ri = 0; p.ci = 1; }
+  else if (p.kind === 'row') { p.ri = _ceGetSquares(p.bi)[p.si].rows.length; _ceMutate(p.bi, sq => CE.ops.addRow(sq, p.si, [v]), p.sync); p.ci = 1; }
+  else { _ceMutate(p.bi, sq => CE.ops.insertChord(sq, p, v), p.sync); p.ci++; }
+  p.kind = 'chord';
+  $('ce-input').value = ''; _cePalettes();
+  const el = _ceMarkInsert(); if (el) _ceReveal(el);
 }
 function _ceApply(fn, reopen) {
   const p = _cePopupCtx; if (!p) return;
@@ -3939,8 +4036,9 @@ function _ceApply(fn, reopen) {
 }
 function _ceSetValue(v) {
   v = String(v || '').trim();
-  if (!v) { _ieHidePopups(); return; }
+  if (!v || !_cePopupCtx) { _ieHidePopups(); return; }
   if (!CE.isChord(v)) { showToast('«' + v + '» — не похоже на аккорд'); return; }
+  if (_cePopupCtx.ins) { _ceInsertValue(v); return; }
   _ceApply((sq, p) => CE.ops.setChord(sq, p, v));
 }
 $('ce-ok').addEventListener('click', () => _ceSetValue($('ce-input').value));
@@ -3950,14 +4048,15 @@ $('ce-palette-song').addEventListener('click', e => { const b = e.target.closest
 $('ce-del').addEventListener('click', () => _ceApply((sq, p) => CE.ops.removeChord(sq, p)));
 $('ce-left').addEventListener('click', () => _ceApply((sq, p) => CE.ops.shiftChord(sq, p, -1), true));
 $('ce-right').addEventListener('click', () => _ceApply((sq, p) => CE.ops.shiftChord(sq, p, 1), true));
+$('ce-after').addEventListener('click', () => { const p = _cePopupCtx; if (p) _ceOpenInsert({ bi: p.bi, si: p.si, ri: p.ri, ci: p.ci + 1, kind: 'chord' }); });
 $('ce-split').addEventListener('click', () => _ceApply((sq, p) => CE.ops.splitRow(sq, p)));
 
 // Текстовый редактор квадратов блока
-let _ceTextBi = -1;
+let _ceTextBi = -1, _ceTextWas = '';
 function _ceOpenText(bi) {
   _ceTextBi = bi;
   $('ce-text-title').textContent = 'Квадраты: ' + (_ieBlocks[bi].label || 'блок');
-  $('ce-text-input').value = CE.squaresToText(_ceGetSquares(bi));
+  $('ce-text-input').value = _ceTextWas = CE.squaresToText(_ceGetSquares(bi), true);
   _ceTextPreview();
   openOverlay('overlay-ce-text');
 }
@@ -3972,6 +4071,7 @@ $('ce-text-save').addEventListener('click', () => {
   const bi = _ceTextBi; if (bi < 0) return;
   const sq = CE.parseSquaresText($('ce-text-input').value);
   closeOverlay('overlay-ce-text');
+  if ($('ce-text-input').value === _ceTextWas) return; // ничего не меняли
   // в тексте могли поменять и раскладку (повторы, строки) — в слова переносятся только правки самих аккордов
   _ceMutate(bi, () => sq, true);
 });
@@ -4009,7 +4109,9 @@ function _pressEnd(x, y) {
 const inner0 = $('song-content-inner');
 inner0.addEventListener('touchstart', e => { _lastTouch = Date.now(); if (e.touches.length === 1) _pressStart(e.touches[0].clientX, e.touches[0].clientY, e.target); }, { passive: true });
 inner0.addEventListener('touchmove', e => _pressMove(e.touches[0].clientX, e.touches[0].clientY, e), { passive: false });
-inner0.addEventListener('touchend', e => { const t = e.changedTouches[0]; _pressEnd(t.clientX, t.clientY); });
+// Панель открывается уже на touchend и может оказаться под пальцем: без preventDefault браузер следом
+// шлёт click, он попадал в кнопку палитры и молча менял аккорд
+inner0.addEventListener('touchend', e => { const t = e.changedTouches[0]; if ((_press || _drag) && e.cancelable) e.preventDefault(); _pressEnd(t.clientX, t.clientY); }, { passive: false });
 inner0.addEventListener('touchcancel', () => { if (_press) clearTimeout(_press.timer); _press = null; _dragEnd(true); });
 inner0.addEventListener('mousedown', e => {
   if (Date.now() - _lastTouch < 800 || e.button !== 0) return;

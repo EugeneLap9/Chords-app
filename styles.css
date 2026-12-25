@@ -191,11 +191,7 @@ body.page-list .header-title { font-size: 32px; font-weight: 800; letter-spacing
 .song-content.mode-both .cs-map, .song-content.mode-words .cs-map { display: none; }
 
 /* ── КАРТА ПЕСНИ (последовательность) ── */
-.cs-map { padding: 2px 0 16px; cursor: pointer; }
-.cs-map-bar { display: flex; gap: 3px; height: 8px; }
-.cs-map-bar i { border-radius: 4px; display: block; background: var(--c); min-width: 6px; }
-.cs-map-labels { display: flex; gap: 3px; margin-top: 6px; font-size: 11px; font-weight: 600; color: var(--muted); }
-.cs-map-labels span { overflow: hidden; white-space: nowrap; text-overflow: clip; min-width: 6px; }
+.cs-map { padding: 2px 0 6px; }
 .cs-map-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
 .cs-map-title { font-size: 12px; color: var(--muted); font-weight: 600; }
 .cs-map-edit { display: flex; align-items: center; gap: 4px; border: 0; background: var(--surface); color: var(--text); border-radius: 10px; padding: 0 12px; height: 38px; font: 600 12px var(--font-ui); cursor: pointer; }
@@ -243,7 +239,7 @@ body.density-compact .cs-bar { padding-top: 0; padding-bottom: 0; }
 body.performing { padding-bottom: calc(84px + var(--safe-bottom)); }
 body.performing .header { padding-top: calc(var(--safe-top) + 4px); padding-bottom: 4px; }
 body.performing .header-actions, body.performing #back-btn, body.performing .song-view-controls, body.performing .setlist-nav-bar,
-body.performing .block-collapse-btn, body.performing .part-fold, body.performing .cs-map-head, body.performing .cs-manual-dot, body.performing .next-song-btn { display: none !important; }
+body.performing .block-collapse-btn, body.performing .part-fold, body.performing .cs-map, body.performing .cs-manual-dot, body.performing .next-song-btn { display: none !important; }
 body.performing .toast { bottom: calc(84px + var(--safe-bottom)); }
 
 /* ── ОВЕРЛЕИ / НИЖНИЕ ПАНЕЛИ ── */
@@ -661,7 +657,7 @@ body.theme-print .cl-c, body.theme-bw .cl-c { color: var(--text); font-weight: 8
 .part-strip-scroll::-webkit-scrollbar { display: none; }
 .part-strip button { height: 38px; padding: 0 13px; border: 0; border-radius: 12px; background: color-mix(in srgb, var(--c, var(--line)) 16%, var(--surface)); color: var(--text); font: 600 13px var(--font-ui); white-space: nowrap; flex-shrink: 0; cursor: pointer; }
 .part-strip .part-fold { width: 40px; padding: 0; background: none; color: var(--muted); display: grid; place-items: center; }
-#song-header[data-mode="chords"] .part-strip { display: none; }
+#song-header[data-mode="chords"] .strip-text, #song-header:not([data-mode="chords"]) .strip-play, #song-header[data-mode="chords"] .part-strip.no-play, #song-header:not([data-mode="chords"]) .part-strip.no-text { display: none; }
 body.inline-editing .part-strip, body.inline-editing .next-song-btn { display: none; }
 body.performing .song-view-header { padding: 0 0 6px; }
 body.performing .part-strip { margin-top: 0; padding-right: 14px; }
@@ -743,3 +739,43 @@ body.inline-editing #song-perf-btn, body.inline-editing .setlist-nav-bar { displ
   .cs-bar { min-width: 0; padding-left: .3em; padding-right: .3em; } .cs-square { gap: 6px; } .cs-repeated .cs-rows { padding: 0 8px 0 10px; }
 }
 @media (max-width: 350px) { .cs-map-title:not(.cs-custom) { display: none; } .mode-seg button { font-size: 12px; } .nav-btn { font-size: 10px; } .drawer-title { font-size: 16px; } }
+
+/* ─── «Только аккорды»: карта, свёрнутые повторы, краткий вид ─── */
+.cs-peek { display: none; flex-wrap: wrap; gap: 2px 14px; margin-top: 4px; font: 600 calc(var(--song-font, 15px) * 1.15)/1.35 var(--font-chord); color: var(--text); }
+.cs-peek span { overflow-wrap: anywhere; }
+.cs-peek i { font-style: normal; color: var(--muted); }
+.cs-peek sub { font-size: .7em; vertical-align: baseline; }
+.block-collapsed .cs-peek { display: flex; }
+.cs-chart .cs-bar { font-size: calc(var(--song-font, 15px) * 1.4 * var(--fit, 1)); padding-top: 1px; padding-bottom: 1px; }
+.cs-chart .cs-pattern { padding: 0; }
+.cs-chart .cs-pattern + .cs-pattern { padding-top: 3px; margin-top: 3px; }
+.cs-chart .cs-letter-big { min-width: 30px; height: 24px; font-size: 14px; }
+.cs-chart .cs-form-list { gap: 4px; }
+.cs-chart .cs-form-row { padding-top: 5px; padding-bottom: 5px; min-height: 40px; }
+
+/* ─── редактор квадратов ─── */
+body.inline-editing .song-content.mode-chords { padding-bottom: 45vh; }
+.ce-block { margin-bottom: 12px; }
+.ce-square { padding: 8px 10px 4px; }
+.ce-sq-head { margin-bottom: 6px; }
+.ce-row .chord-badge { padding: 0 6px; }
+.ce-block > .ce-sq-foot button { height: 40px; margin: 0; border-radius: 12px; font-size: 13px; }
+.ce-empty { font-size: 14px; color: var(--muted); padding: 2px 0 10px; }
+.ce-twins { width: 100%; min-height: 44px; margin: 0 0 8px; padding: 8px 12px; border: 0; border-radius: 12px; background: var(--chord-dim); color: var(--text); font: 600 14px var(--font-ui); cursor: pointer; }
+.ce-row .ie-insert-cursor { align-self: center; }
+#ce-popup.is-insert #ce-actions { display: none; }
+#ce-after { flex: 0 0 52px; font-size: 20px; }
+@media print { .cs-peek { display: none !important; } }
+/* короткие квадраты в кратком виде встают рядом */
+.cs-chart-block .chords-only-rows-wrap { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.cs-chart .cs-pattern, .cs-chart .cs-pattern + .cs-pattern { flex: 1 1 auto; max-width: 100%; border-top: 0; padding: 0; margin: 0; }
+.ce-row { gap: 4px; }
+.ce-row .chord-badge { font-size: calc(var(--song-font, 15px) * 1.35); }
+.ce-add-chord { flex-basis: 38px; }
+/* низкий экран: между шапкой и панелью должен помещаться сам аккорд */
+@media (max-height: 640px) {
+  #inline-edit-label, #ce-hint { display: none; }
+  .ce-sheet-title { justify-content: space-between; }
+  #ce-popup { gap: 6px; padding-top: 8px; padding-bottom: calc(10px + var(--safe-bottom)); }
+  #ce-popup .ce-palette button { height: 38px; }
+}

@@ -149,8 +149,33 @@
     else { lab = bareLabelLine(m[1]); if (!lab) return null; }
     return { label: lab, repeat: Math.max(1, Math.min(99, n)) };
   }
+  // «%» в схеме — «повторить предыдущий такт»: «| C | % | G | % |» → «| C | C | G | G |».
+  // state.bar — последний такт (аккорды), переходит на следующую строку той же части.
+  function expandPercent(line, state) {
+    var br = line.indexOf('[') !== -1;
+    var chordsIn = function (t) {
+      if (br) return parseLine(t).chords;
+      return t.split(/\s+/).filter(isChord);
+    };
+    var words = br ? line.replace(/\[([^\]]+)\]/g, function (m, c) { return isChord(c.trim()) ? ' ' : m; })
+                   : line.split(/\s+/).filter(function (t) { return !isChord(t.replace(/^\|+|\|+$/g, '')); }).join(' ');
+    if (!barLine(words) || (!/[%|]/.test(line) && !br)) { state.bar = null; return line; }
+    var show = function (list) { return list.map(function (c) { return br ? '[' + c + ']' : c; }).join(' '); };
+    if (line.indexOf('|') !== -1) return line.split('|').map(function (part) {
+      var cs = chordsIn(part);
+      if (cs.length) { state.bar = cs; return part.replace(/%/g, function () { return show(cs.slice(-1)); }); }
+      return state.bar ? part.replace(/%/g, function () { return show(state.bar); }) : part;
+    }).join('|');
+    return line.split(br ? /(\[[^\]]+\]|%)/ : /(\s+)/).map(function (t) {
+      if (t === '%') return state.bar ? show(state.bar) : t;
+      var cs = chordsIn(t); if (cs.length) state.bar = cs;
+      return t;
+    }).join('');
+  }
   function normalizeLyrics(text) {
+    var hasPercent = String(text || '').indexOf('%') !== -1, state = { bar: null };
     return String(text || '').replace(/\r/g, '').split('\n').map(function (l) {
+      if (hasPercent && l.trim()) l = expandPercent(l, state);
       var lr = labelWithRepeat(l); if (lr) return '[' + lr.label + ']' + (lr.repeat > 1 ? '\n#repeat:' + lr.repeat : '');
       var bl = /^\s*\[([^\]]+)\]\s*:\s*$/.exec(l); if (bl && isBlockLabel(bl[1])) return '[' + bl[1].trim() + ']';
       var lab = bareLabelLine(l); if (lab) return '[' + lab + ']';
@@ -172,6 +197,8 @@
     if (m) return { repeat: parseInt(m[1] || m[2], 10) || 1 };
     return null;
   }
+  // Повтор в конце строки со словами: «[C]Свят [G]Господь ×2», «… (2 раза)» — поётся и играется дважды
+  var TAIL_REPEAT_RE = /\s+\(?\s*(?:[×xх*]\s*(\d{1,2})|(\d{1,2})\s*(?:раза?|[×xх]))\s*\)?\s*$/i;
   function parseLine(line) {
     var chords = [];
     String(line || '').replace(/\[([^\]]+)\]/g, function (_, inner) {
@@ -183,6 +210,7 @@
     var repeat = 1;
     var bars = chords.length ? barLine(lyric) : null;
     if (bars) { repeat = bars.repeat; lyric = ''; }
+    else if (chords.length) { var tail = TAIL_REPEAT_RE.exec(lyric); if (tail) repeat = parseInt(tail[1] || tail[2], 10) || 1; }
     return { chords: chords, repeat: Math.max(1, Math.min(99, repeat)), lyric: lyric };
   }
 
@@ -210,6 +238,7 @@
     (boundsArr || []).forEach(function (b) { isB[b] = true; });
     var hasBounds = !!(boundsArr && boundsArr.length);
     function aligned(i) { return !hasBounds || i === 0 || i === n || isB[i]; }
+    function lineEdge(i) { return i === 0 || i === n || !!isB[i]; }
     function same(a, b, L) { for (var t = 0; t < L; t++) if (keys[a + t] !== keys[b + t]) return false; return true; }
 
     var cost = new Array(n + 1), choice = new Array(n + 1);
@@ -219,10 +248,13 @@
       var maxL = Math.min(MAX_PATTERN, Math.floor((n - i) / 2));
       for (var L = 1; L <= maxL; L++) {
         var k = 1;
-        while (i + (k + 1) * L <= n && same(i, i + k * L, L)) k++;
+        while (k < 99 && i + (k + 1) * L <= n && same(i, i + k * L, L)) k++; // повтор хранится до ×99
         if (k < 2) continue;
         for (var kk = k; kk >= 2; kk--) {
           var end = i + kk * L;
+          // «C C C G» — это строка из четырёх тактов, а не «C ×3» и отдельно «G»: один аккорд
+          // сворачиваем, только если повтор занимает строки целиком (или звучит 4 раза и дольше)
+          if (unitPenalty && L === 1 && kk < 4 && !(lineEdge(i) && lineEdge(end))) continue;
           var pen = 0.001 * L;
           if (!aligned(i)) pen += 0.35;
           if (!aligned(end)) pen += 0.35;
@@ -504,7 +536,8 @@
     var chords = [];
     s.split(/\s+/).filter(Boolean).forEach(function (t) {
       t = t.replace(/^[\[(]+|[\])]+$/g, '').replace(/,$/, '');
-      if (!t || t === '-' || t === '–' || t === '%' ) return;
+      if (!t || t === '-' || t === '–') return;
+      if (t === '%') { if (chords.length) chords.push(chords[chords.length - 1]); return; }
       if (isChord(t)) chords.push(t); else if (invalid) invalid.push(t);
     });
     return { chords: chords, repeat: rep };
@@ -545,11 +578,12 @@
   }
 
   function rowToText(r) { return r.chords.join(' ') + (r.repeat > 1 ? ' ×' + r.repeat : ''); }
-  function squaresToText(squares) {
+  // exact — в поле правки: квадрат из нескольких строк остаётся одним квадратом, «(C G | D A)»
+  function squaresToText(squares, exact) {
     return normalizeSquares(squares).map(function (sq) {
       if (sq.rows.length === 1) return rowToText(sq.rows[0]) + (sq.repeat > 1 ? ' ×' + sq.repeat : '');
       // Не повторяющийся квадрат без вложенных повторов — просто строки (читабельнее)
-      if (sq.repeat === 1) return sq.rows.map(rowToText).join('\n');
+      if (sq.repeat === 1 && !exact) return sq.rows.map(rowToText).join('\n');
       return '(' + sq.rows.map(rowToText).join(' | ') + ')' + (sq.repeat > 1 ? ' ×' + sq.repeat : '');
     }).join('\n');
   }
@@ -594,7 +628,7 @@
     return Object.keys(res).map(Number).sort(function (a, b) { return a - b; }).map(function (bi) {
       var sq = entrySquaresAt(res[bi], 0, res[bi].baseNotation);
       var label = blocks[bi] && blocks[bi].label ? '[' + blocks[bi].label + ']\n' : '';
-      return label + squaresToText(sq);
+      return label + squaresToText(sq, true);
     }).join('\n\n');
   }
 
@@ -738,7 +772,8 @@
   // Разные квадраты песни получают буквы A, B, C… (по первому появлению),
   // каждая часть — последовательность букв с повторами: «Куплет 1: A ×2 B».
   function squareSig(sq) {
-    return sq.rows.map(function (r) { return r.chords.map(chordKey).join(' ') + (r.repeat > 1 ? '*' + r.repeat : ''); }).join('|');
+    // по звучанию: «Am F | C G» в две строки и «Am F C G» в одну — один и тот же квадрат
+    return expandSquares([{ repeat: 1, rows: sq.rows }]).map(chordKey).join(' ');
   }
   // Номер квадрата римскими цифрами: 0 → I, 1 → II, 3 → IV, 8 → IX …
   function romanName(i) {
@@ -1256,17 +1291,21 @@
     var s = clone(squares);
     if (!s[si] || !s[si + 1]) return normalizeSquares(s);
     var a = s[si], b = s[si + 1];
-    var rows = [];
-    for (var i = 0; i < a.repeat; i++) rows.push.apply(rows, clone(a.rows));
-    var brows = [];
-    for (var j = 0; j < b.repeat; j++) brows.push.apply(brows, clone(b.rows));
-    s.splice(si, 2, { repeat: 1, rows: rows.concat(brows) });
+    // повтор квадрата из одной строки остаётся повтором строки: «Am F ×4» + «C G» → «(Am F ×4 | C G)»
+    var flat = function (sq) {
+      if (sq.rows.length === 1) return [{ chords: sq.rows[0].chords, repeat: clampRep(sq.repeat * clampRep(sq.rows[0].repeat)) }];
+      var rows = [];
+      for (var i = 0; i < sq.repeat; i++) rows.push.apply(rows, clone(sq.rows));
+      return rows;
+    };
+    s.splice(si, 2, { repeat: 1, rows: flat(a).concat(flat(b)) });
     return normalizeSquares(s);
   }
   // Повторный авто-анализ того, что пользователь уже набрал (не меняя звучание).
   function recompress(squares) {
-    var flat = expandSquares(squares);
-    return analyzeSequence(flat, []);
+    var seq = [], bounds = []; // границы строк сохраняем: по ним квадрат делится на строки
+    expandSlots(squares || []).forEach(function (x) { if (x.ci === 0) bounds.push(seq.length); seq.push(x.chord); });
+    return analyzeSequence(seq, bounds);
   }
 
   // ─────────────────────── MUSIC HELPERS ───────────────────────
@@ -1283,7 +1322,7 @@
     var steps = minor ? [[0, 'm'], [3, ''], [5, 'm'], [7, 'm'], [7, ''], [8, ''], [10, ''], [7, '7']]
                       : [[0, ''], [2, 'm'], [4, 'm'], [5, ''], [7, ''], [9, 'm'], [7, '7'], [10, '']];
     var seen = {}, out = [];
-    steps.forEach(function (st) { var c = names[(root + st[0]) % 12] + st[1]; if (!seen[c]) { seen[c] = 1; out.push(c); } });
+    steps.forEach(function (st) { var c = (st[0] === 10 && !minor && root === 0 ? 'Bb' : names[(root + st[0]) % 12]) + st[1]; if (!seen[c]) { seen[c] = 1; out.push(c); } });
     return out;
   }
 
@@ -1445,7 +1484,7 @@
     squareSig: squareSig, songChart: songChart, romanName: romanName,
     transposeChord: transposeChord, chordKey: chordKey, chordEq: chordEq,
     chordInfo: chordInfo, chordHtml: chordHtml, detectKey: detectKey, keyScore: keyScore, chordToDegree: chordToDegree, isDegree: isDegree, blockKeysOf: blockKeysOf,
-    parseLine: parseLine, blockSequence: blockSequence, compressKeys: compressKeys, splitRows: splitRows,
+    parseLine: parseLine, TAIL_REPEAT_RE: TAIL_REPEAT_RE, blockSequence: blockSequence, compressKeys: compressKeys, splitRows: splitRows,
     analyzeBlock: analyzeBlock, analyzeSequence: analyzeSequence, squaresFromRows: squaresFromRows,
     normalizeSquares: normalizeSquares, expandSquares: expandSquares, normalizeEntry: normalizeEntry,
     makeEntry: makeEntry, transposeSquares: transposeSquares, entrySquaresAt: entrySquaresAt,

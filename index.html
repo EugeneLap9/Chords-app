@@ -113,17 +113,18 @@
 <div class="chord-edit-popup" id="ce-popup">
   <div class="ce-sheet-title">
     <input id="ce-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" maxlength="14" aria-label="Аккорд">
-    <span>Удерживайте аккорд в квадрате, чтобы перетащить</span>
+    <span id="ce-hint">Удерживайте аккорд в квадрате, чтобы перетащить</span>
     <button class="chord-popup-ok ce-ok-inline" id="ce-ok">OK</button>
   </div>
   <div class="ce-palette-label">Аккорды тональности</div>
   <div class="ce-palette" id="ce-palette-key"></div>
   <div class="ce-palette-label" id="ce-palette-song-label">Ещё в песне</div>
   <div class="ce-palette" id="ce-palette-song"></div>
-  <div class="chord-popup-row1">
+  <div class="chord-popup-row1" id="ce-actions">
     <button class="chord-popup-soft" id="ce-left" aria-label="Сдвинуть влево"><svg class="ico"><use href="#i-left"/></svg></button>
     <button class="chord-popup-soft" id="ce-split" title="Перенести остаток на новую строку"><svg class="ico"><use href="#i-split"/></svg>Строка</button>
     <button class="chord-popup-soft" id="ce-right" aria-label="Сдвинуть вправо"><svg class="ico"><use href="#i-right"/></svg></button>
+    <button class="chord-popup-soft" id="ce-after" aria-label="Добавить аккорд после этого">＋</button>
     <button class="chord-popup-delete" id="ce-del" aria-label="Удалить аккорд" style="flex:0 0 52px"><svg class="ico"><use href="#i-trash"/></svg></button>
   </div>
 </div>
@@ -277,7 +278,7 @@
 <!-- CHORDS-ONLY: текстовый редактор блока -->
 <div class="overlay" id="overlay-ce-text"><div class="drawer"><div class="drawer-handle"></div>
   <div class="drawer-header"><div class="drawer-title" id="ce-text-title">Квадраты текстом</div><button class="drawer-close" data-close="overlay-ce-text" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button></div>
-  <div class="hint-box"><strong>Am F C G ×4</strong> — строка 4 раза · <strong>(Am F | C G) ×2</strong> — квадрат из двух строк · каждая строка — отдельный квадрат.</div>
+  <div class="hint-box"><strong>Am F C G ×4</strong> — строка 4 раза · <strong>(Am F | C G) ×2</strong> — квадрат из двух строк · новая строка — новый квадрат.</div>
   <textarea class="form-textarea" id="ce-text-input" rows="8" spellcheck="false" autocapitalize="off"></textarea>
   <div class="ce-preview" id="ce-text-preview"></div>
   <button class="btn-primary" id="ce-text-save" style="margin-top:12px">Применить</button>
