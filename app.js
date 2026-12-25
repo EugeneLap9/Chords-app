@@ -4694,6 +4694,35 @@ if (window.visualViewport) {
   vv.addEventListener('resize', onVv); vv.addEventListener('scroll', onVv);
 }
 
+// ═══════════════════════════════════════════
+//  ОБНОВЛЕНИЕ ПРИЛОЖЕНИЯ
+//  Телефон держит файлы в памяти, и после публикации люди видели старую версию. Метку версии ставит
+//  scripts/stamp.js (app.js?v=…); без метки проверка выключена.
+// ═══════════════════════════════════════════
+const APP_V = ((([...document.scripts].find(x => /\/app\.js\?v=/.test(x.src)) || {}).src || '').match(/\?v=(\w+)/) || [])[1];
+let _updAt = 0;
+const _updBusy = () => _inlineEditActive || performanceMode || !!document.querySelector('.overlay.open, .confirm-dialog-overlay');
+async function checkUpdate(atStart) {
+  if (!APP_V || !navigator.onLine || Date.now() - _updAt < 60000) return;
+  _updAt = Date.now();
+  try {
+    const r = await fetch('index.html', { cache: 'no-store' });
+    const v = r.ok && ((await r.text()).match(/app\.js\?v=(\w+)/) || [])[1];
+    if (!v || v === APP_V) return;
+    if (sessionStorage.getItem('cb_upd') === v) return; // уже перезагружались ради неё — не зацикливаемся
+    const go = async () => {
+      sessionStorage.setItem('cb_upd', v);
+      await fetch(location.pathname + location.search, { cache: 'reload' }).catch(() => {}); // свежая страница вместо сохранённой
+      saveSession(); location.reload();
+    };
+    if (_updBusy()) { _updAt = 0; return; } // на сцене и во время правки не мешаем — предложим позже
+    if (atStart) { await go(); return; }
+    showToastAction('Вышло обновление', 'Обновить', () => { if (!_updBusy()) go(); });
+  } catch {} // нет сети — проверим в следующий раз
+}
+setTimeout(() => checkUpdate(true), 1200);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkUpdate(false); });
+
 applyTheme(currentTheme());
 applyFontSize();
 applyDensityMode();
