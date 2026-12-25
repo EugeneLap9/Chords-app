@@ -779,3 +779,6 @@ body.inline-editing .song-content.mode-chords { padding-bottom: 45vh; }
   #ce-popup { gap: 6px; padding-top: 8px; padding-bottom: calc(10px + var(--safe-bottom)); }
   #ce-popup .ce-palette button { height: 38px; }
 }
+/* длинные аккорды — ровно по два в ряд */
+.cs-row.cs-two { display: grid; grid-template-columns: repeat(2, max-content); padding-bottom: 6px; }
+.cs-row.cs-two .cs-bar:nth-child(odd) { border-left: 0; padding-left: 2px; }

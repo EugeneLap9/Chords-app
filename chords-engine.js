@@ -256,8 +256,10 @@
           // сворачиваем, только если повтор занимает строки целиком (или звучит 4 раза и дольше)
           if (unitPenalty && L === 1 && kk < 4 && !(lineEdge(i) && lineEdge(end))) continue;
           var pen = 0.001 * L;
-          if (!aligned(i)) pen += 0.35;
-          if (!aligned(end)) pen += 0.35;
+          // пару «F G» из конца одной строки и начала другой в «×2» не выдёргиваем
+          var off = kk === 2 ? 0.6 : 0.35;
+          if (!aligned(i)) pen += off;
+          if (!aligned(end)) pen += off;
           if (unitPenalty && L === 1 && kk < 3) pen += 0.6;   // «G G» не схлопываем в «G ×2»
           var c = L + repCost + pen + cost[end];
           // При равной цене повтор, начинающийся раньше, лучше «хвоста» перед ним:
@@ -294,7 +296,59 @@
     if (allShort && chords.length >= 3) return chunk(chords, 4);
     var out = [];
     segs.forEach(function (s) { if (s.length > 8) out.push.apply(out, chunk(s, 4)); else out.push(s); });
+    // трогаем только явный столбик: две и больше строк по одному аккорду
+    return out.length >= 3 && out.filter(function (s) { return s.length === 1; }).length >= 2 ? joinShort(out) : out;
+  }
+  // Короткие строки песни («A», «A», «D E A») собираем в фразы около 4 аккордов: столбик из
+  // одиночных аккордов читать на ходу нельзя. Строки не режем, длиннее 5 не собираем.
+  function joinShort(segs) {
+    var n = segs.length, best = new Array(n + 1), cut = new Array(n + 1);
+    best[n] = 0;
+    for (var i = n - 1; i >= 0; i--) {
+      best[i] = Infinity;
+      for (var j = i, len = 0; j < n; j++) {
+        len += segs[j].length;
+        if (j > i && len > 5) break;
+        var c = (len >= 4 && j === i ? 0 : (len - 4) * (len - 4)) + best[j + 1]; // целую длинную строку не штрафуем
+        if (c < best[i] || (c === best[i] && len <= 4)) { best[i] = c; cut[i] = j + 1; }
+      }
+    }
+    var out = [];
+    for (var p = 0; p < n; p = cut[p]) out.push([].concat.apply([], segs.slice(p, cut[p])));
     return out;
+  }
+  // Для показа: подряд идущие обрывки («A ×2», «D E A», «A ×3», «E») — один квадрат из фраз.
+  // Звучание то же; сохранённая раскладка и редактор не меняются.
+  function tidySquares(squares) {
+    var out = [], run = [];
+    function small(sq) { return sq.rows.length === 1 && sq.rows[0].repeat === 1 && sq.rows[0].chords.length <= 3 && sq.rows[0].chords.length * sq.repeat <= 4; }
+    function flush() {
+      var single = run.some(function (sq) { return sq.rows[0].chords.length === 1; });
+      // пара «A D» и «E» — тоже одна фраза; но «A D ×2» и «A» остаются: там повтор важнее
+      var pair = run.length === 2 && expandSquares(run).length <= 5 && run.every(function (sq) { return sq.repeat === 1 || sq.rows[0].chords.length === 1; });
+      if (single && (run.length >= 3 || pair)) {
+        out.push({ repeat: 1, rows: joinShort(run.map(function (sq) { return expandSquares([sq]); })).map(function (c) { return { chords: c, repeat: 1 }; }) });
+      } else out.push.apply(out, run);
+      run = [];
+    }
+    (squares || []).forEach(function (sq) { if (small(sq)) run.push(sq); else { flush(); out.push(sq); } });
+    flush();
+    // длинную строку делим пополам (8 → 4+4, 6 → 3+3): на телефоне она мельчала и переносилась где попало
+    return out.map(function (sq) {
+      var rows = [];
+      sq.rows.forEach(function (r) {
+        var n = r.chords.length;
+        if (n <= 5 || r.repeat > 1) { rows.push(r); return; }
+        var size = n > 8 ? 4 : Math.ceil(n / 2);
+        chunk(r.chords, size).forEach(function (c) { rows.push({ chords: c, repeat: 1 }); });
+      });
+      // последний аккорд не оставляем на строке в одиночестве
+      var last = rows[rows.length - 1], prev = rows[rows.length - 2];
+      if (prev && last.chords.length === 1 && last.repeat === 1 && prev.repeat === 1 && prev.chords.length <= 4) {
+        rows = rows.slice(0, -2).concat([{ chords: prev.chords.concat(last.chords), repeat: 1 }]);
+      }
+      return { repeat: sq.repeat, rows: rows };
+    });
   }
 
   function relBounds(bounds, start, len) {
@@ -1484,7 +1538,7 @@
     squareSig: squareSig, songChart: songChart, romanName: romanName,
     transposeChord: transposeChord, chordKey: chordKey, chordEq: chordEq,
     chordInfo: chordInfo, chordHtml: chordHtml, detectKey: detectKey, keyScore: keyScore, chordToDegree: chordToDegree, isDegree: isDegree, blockKeysOf: blockKeysOf,
-    parseLine: parseLine, TAIL_REPEAT_RE: TAIL_REPEAT_RE, blockSequence: blockSequence, compressKeys: compressKeys, splitRows: splitRows,
+    parseLine: parseLine, TAIL_REPEAT_RE: TAIL_REPEAT_RE, blockSequence: blockSequence, compressKeys: compressKeys, splitRows: splitRows, tidySquares: tidySquares,
     analyzeBlock: analyzeBlock, analyzeSequence: analyzeSequence, squaresFromRows: squaresFromRows,
     normalizeSquares: normalizeSquares, expandSquares: expandSquares, normalizeEntry: normalizeEntry,
     makeEntry: makeEntry, transposeSquares: transposeSquares, entrySquaresAt: entrySquaresAt,

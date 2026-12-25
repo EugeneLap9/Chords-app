@@ -953,7 +953,7 @@ const BLOCK_COLOR_MAP = [
   { keys: ['припев', 'chorus', 'refrain', 'реф', 'хор'], color: 'var(--chorus)' },
   { keys: ['бридж', 'bridge', 'мост'], color: 'var(--bridge)' },
   { keys: ['вступление', 'вступ', 'intro'], color: 'var(--intro)' },
-  { keys: ['проигрыш', 'instrumental', 'соло', 'solo', 'interlude', 'turnaround', 'turn', 'вставка'], color: 'var(--solo)' },
+  { keys: ['проигрыш', 'instrumental', 'инструментал', 'инстр', 'соло', 'solo', 'interlude', 'turnaround', 'turn', 'вставка'], color: 'var(--solo)' },
   { keys: ['аутро', 'outro', 'концовка', 'ending', 'кода', 'coda', 'тег', 'tag'], color: 'var(--outro)' },
 ];
 const FALLBACK_COLORS = ['var(--verse)', 'var(--chorus)', 'var(--bridge)', 'var(--intro)', 'var(--solo)', 'var(--outro)'];
@@ -1082,11 +1082,15 @@ function fitChords() {
   inner.querySelectorAll('.chords-only-block').forEach(block => {
     block.style.setProperty('--fit', '1');
     const rows = [...block.querySelectorAll('.cs-row')];
-    rows.forEach(r => r.classList.remove('cs-wrap'));
-    let scale = 1;
-    for (const r of rows) {
-      const avail = r.clientWidth, need = r.scrollWidth;
-      if (avail > 0 && need > avail + 1) scale = Math.min(scale, avail / need);
+    rows.forEach(r => r.classList.remove('cs-wrap', 'cs-two'));
+    const measure = () => rows.reduce((m, r) => r.clientWidth > 0 && r.scrollWidth > r.clientWidth + 1 ? Math.min(m, r.clientWidth / r.scrollWidth) : m, 1);
+    let scale = measure();
+    if (scale < FIT_MIN) {
+      // не влезает и в уменьшенном виде: квадрат с длинными аккордами ставим ровно по два в ряд
+      rows.filter(r => r.clientWidth > 0 && r.scrollWidth * FIT_MIN > r.clientWidth + 1).forEach(r => {
+        r.closest('.cs-rows').querySelectorAll('.cs-row').forEach(x => { if (x.children.length > 2) x.classList.add('cs-two'); });
+      });
+      scale = measure();
     }
     scale = Math.max(FIT_MIN, Math.floor(scale * 100) / 100);
     block.style.setProperty('--fit', String(scale));
@@ -1121,7 +1125,7 @@ function peekHtml(squares, map) {
 // Часть, которая уже звучала выше с теми же аккордами, свёрнута и помечена «как …».
 function renderChordsOnly(song, blocks, transpose, notation, kv) {
   kv = kv || {};
-  const analysis = CE.analyzeSong(blocks, song.chordsOnlyLayout, transpose, notation);
+  const analysis = CE.analyzeSong(blocks, song.chordsOnlyLayout, transpose, notation).map(a => ({ ...a, squares: CE.tidySquares(a.squares) }));
   const items = CE.resolveArrangement(song.arrangement, blocks, analysis);
   const custom = !!(song.arrangement && song.arrangement.length) && !CE.isDefaultArrangement(song.arrangement, blocks, analysis);
   const shown = new Map(); // sig → label первого показа
@@ -1149,7 +1153,7 @@ function renderChordsOnly(song, blocks, transpose, notation, kv) {
     const ck = 'a:' + keys[it.bi] + ':' + nth, collapsed = isCollapsed(song.id, ck, isRepeat, 'a' + i);
     const note = isRepeat ? `<span class="cs-repeat-note">как ${escapeHtml(firstLabel === a.label ? 'выше' : firstLabel)}</span>` : '';
     const times = it.repeat > 1 ? `<span class="cs-times-badge">×${it.repeat}</span>` : '';
-    const manual = a.manual ? '<span class="cs-manual-dot" title="Ручная раскладка">свои квадраты</span>' : '';
+    const manual = a.manual && !isRepeat ? '<span class="cs-manual-dot" title="Ручная раскладка">свои квадраты</span>' : '';
     const label = `<span class="chords-only-label">${escapeHtml(a.label || (a.bi === 0 ? 'Начало' : 'Без метки'))}</span>${kv.keyNote ? kv.keyNote(it.bi) : ''}`;
     return `<div class="chords-only-block${isRepeat ? ' is-repeat' : ''}${collapsed ? ' block-collapsed' : ''}" id="co-item-${i}" data-orig-bi="${it.bi}" style="--block-color:${color}">
       <div class="chords-only-header">${label}${times}${note}${manual}${collapseBtn(ck, collapsed)}</div>
